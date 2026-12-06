@@ -73,3 +73,12 @@ def test_insufficient_evidence_allows_null_service_but_requires_next_checks():
             next_readonly_checks=[],
             suggested_remediation="",
         )
+
+
+@pytest.mark.parametrize("names", [["   "], ["db", " db "]])
+def test_backup_names_nonempty_and_unique(names):
+    with pytest.raises(ValidationError):
+        ReportPayload(status="diagnosed", root_cause=RootCausePrediction(
+            service="frontend", fault_type="cpu", confidence=0.5),
+            backup_candidates=[BackupCandidate(service=n, confidence=0.1) for n in names],
+            evidence_refs=[], observed_facts=[], next_readonly_checks=[], suggested_remediation="")

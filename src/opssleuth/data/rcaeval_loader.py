@@ -65,9 +65,32 @@ def _table(case, name):
     return None
 
 
+# HF traces also carry a display-only time (e.g. "21:24"). Prefer epoch fields.
+_TIME_COLUMNS = ("ts", "startTime", "startTimeMillis", "timestamp", "time")
+
+
+def _to_unix_seconds(series):
+    """Normalize epoch s/ms/us/ns independently, without rounding ns through a float."""
+    values = pd.to_numeric(series, errors="raise")
+    magnitude = values.abs()
+    divisor = pd.Series(1, index=series.index, dtype="int64")
+    for threshold, scale in ((10**11, 10**3), (10**14, 10**6), (10**17, 10**9)):
+        divisor = divisor.mask(magnitude >= threshold, scale)
+    return (values // divisor).astype("Int64")
+
+
+def _with_ts(frame):
+    col = next((c for c in _TIME_COLUMNS if c in frame), None)
+    if col is None:
+        raise ValueError("telemetry table lacks a timestamp column")
+    return frame.drop(columns=[c for c in _TIME_COLUMNS if c in frame]).assign(
+        ts=_to_unix_seconds(frame[col]))
+
+
 def _metrics(frame):
     if frame is None or frame.empty:
         return pd.DataFrame(columns=["ts", "service"])
+    frame = _with_ts(frame)
     numeric = [c for c in frame.select_dtypes(include="number")
                if c.lower() not in {"ts", "time", "timestamp", "fault", "system"} and not _LABEL.search(c)]
     if "service" in frame:
@@ -78,7 +101,7 @@ def _metrics(frame):
         service, sep, metric = col.partition("_")
         if sep:
             by_service.setdefault(service, {})[col] = metric
-    blocks = [frame[["time", *cols]].rename(columns={"time": "ts", **cols}).assign(service=svc)
+    blocks = [frame[["ts", *cols]].rename(columns=cols).assign(service=svc)
               for svc, cols in by_service.items()]
     return pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame(columns=["ts", "service"])
 
@@ -86,9 +109,9 @@ def _metrics(frame):
 def _logs(frame):
     if frame is None or frame.empty:
         return None
+    frame = _with_ts(frame)
     if "container_name" in frame:
         frame = frame.rename(columns={"container_name": "service"})
-        frame["ts"] = frame["time"] if "time" in frame else frame["timestamp"] // 10**9
     if "level" not in frame:
         level = frame["message"].str.extract(r"(?i)\b(FATAL|ERROR|WARN(?:ING)?|DEBUG|INFO)\b",
                                              expand=False).str.upper().replace("WARNING", "WARN")
@@ -100,16 +123,19 @@ def _logs(frame):
 def _traces(frame):
     if frame is None or frame.empty:
         return None
+    frame = _with_ts(frame)
     cols = ["ts", "caller", "callee", "duration_ms", "error"]
     if "caller" in frame:
         return frame[cols].copy()
-    parents = frame[["traceID", "spanID", "serviceName"]].drop_duplicates().rename(
+    parents = frame[["traceID", "spanID", "serviceName"]].drop_duplicates(subset=["traceID", "spanID"]).rename(
         columns={"spanID": "parentSpanID", "serviceName": "caller"})
     edges = frame.merge(parents, on=["traceID", "parentSpanID"], validate="many_to_one")
-    edges = edges.rename(columns={"time": "ts", "serviceName": "callee"})
+    edges = edges.rename(columns={"serviceName": "callee"})
     edges["duration_ms"] = edges["duration"] / 1000
-    edges["error"] = pd.to_numeric(edges["statusCode"], errors="coerce").ne(0).where(
-        edges["statusCode"].notna())
+    codes = edges["statusCode"]
+    numeric = pd.to_numeric(codes, errors="coerce").astype("Float64")
+    textual = codes.astype("string").str.strip().str.upper().map({"OK": False, "ERROR": True})
+    edges["error"] = numeric.ne(0).fillna(textual).astype("boolean")
     return edges[cols]
 
 

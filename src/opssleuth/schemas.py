@@ -50,7 +50,10 @@ class ReportPayload(BaseModel):
         primary = self.root_cause
         if self.status == "diagnosed" and not (primary.service or "").strip():
             raise ValueError("diagnosed requires a root cause service")
-        if any(b.service == primary.service for b in self.backup_candidates):
+        names = [b.service.strip() for b in self.backup_candidates]
+        if "" in names or len(set(names)) != len(names):
+            raise ValueError("backup service names must be nonempty and distinct")
+        if (primary.service or "").strip() in names:
             raise ValueError("backup duplicates the root cause service")
         if primary.confidence + sum(b.confidence for b in self.backup_candidates) > 1 + 1e-6:
             raise ValueError("combined confidence exceeds one")

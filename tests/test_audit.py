@@ -82,3 +82,69 @@ def test_upstream_parquet_layout_keeps_labels_out_and_normalizes_units(tmp_path)
     assert clean.traces[["caller", "callee", "duration_ms", "error"]].values.tolist() == [
         ["ts-ui", "ts-db", 3.0, True]
     ]
+
+
+def test_clean_availability_and_precise_signatures():
+    from dataclasses import replace
+    import pandas as pd
+    from opssleuth.data.rcaeval_loader import RawCaseTelemetry
+    from opssleuth.schemas import CaseGroundTruth
+
+    gt = CaseGroundTruth(case_id="x", dataset="RE3", system="sock_shop", root_cause_service="db",
+                         fault_type="f1", fault_group="ss::db::f1", inject_ts=4)
+    messages = ["Segmentation fault", "RPC fault", "Spring dependency inject", "tc normal",
+                "chaosblade started", "chaos-mesh started", "tc qdisc add"]
+    logs = pd.DataFrame({"ts": range(7), "service": ["db"] * 4 + ["only-injector"] * 3,
+                         "level": "ERROR", "message": messages})
+    metrics = pd.DataFrame({"ts": [1, 8], "service": ["db", "db"], "page_fault_count": [2, 3]})
+    raw = RawCaseTelemetry("x", "sock_shop", metrics, logs, None)
+    clean, row = audit_and_scrub_case(raw, gt)
+    assert clean.logs.message.tolist() == messages[:4]
+    assert "page_fault_count" in clean.metrics and row.service_count == 1
+    assert {"chaosblade", "chaos-mesh", "tc qdisc"} <= set(row.injector_hits)
+    only_artifacts = replace(raw, logs=logs.iloc[4:], metrics=metrics.rename(
+        columns={"page_fault_count": "netem_drops"}))
+    _, empty = audit_and_scrub_case(only_artifacts, gt)
+    assert not empty.has_metrics and not empty.has_logs and empty.service_count == 0
+
+
+def test_timestamp_aliases_and_units_on_each_modality():
+    import pandas as pd
+    from opssleuth.data.rcaeval_loader import _logs, _metrics, _traces
+
+    sec = 1_700_000_000
+    for alias in ("ts", "time", "timestamp", "startTime"):
+        for scale in (1, 10**3, 10**6, 10**9):
+            stamp = sec * scale + (scale - 1)
+            logs = _logs(pd.DataFrame({alias: [stamp], "container_name": ["db"], "message": ["ok"]}))
+            metrics = _metrics(pd.DataFrame({alias: [stamp], "db_cpu": [2]}))
+            traces = _traces(pd.DataFrame({alias: [stamp], "caller": ["front"], "callee": ["db"],
+                                           "duration_ms": [1], "error": [False]}))
+            assert [f.ts.item() for f in (logs, metrics, traces)] == [sec] * 3
+            assert set(metrics) == {"ts", "service", "cpu"}
+
+
+def test_duplicate_parent_key_and_mixed_trace_status():
+    import pandas as pd
+    from opssleuth.data.rcaeval_loader import _traces
+
+    frame = pd.DataFrame({
+        "time": [1] * 6, "traceID": ["A"] * 6, "spanID": ["p", "p", "a", "b", "c", "d"],
+        "parentSpanID": ["", "", "p", "p", "p", "p"], "duration": [3000] * 6,
+        "serviceName": ["front", "another", "db", "db", "db", "db"],
+        "statusCode": [0, 0, "OK", "ERROR", "0", 2],
+    })
+    edges = _traces(frame)
+    assert edges.caller.tolist() == ["front"] * 4
+    assert edges.error.tolist() == [False, True, False, True]
+
+
+def test_trace_display_time_does_not_shadow_epoch_start_time():
+    import pandas as pd
+    from opssleuth.data.rcaeval_loader import _traces
+
+    spans = pd.DataFrame({"time": ["21:24", "21:25"],
+                          "startTime": [1_700_000_000_123_456, 1_700_000_001_123_456],
+                          "spanID": ["01", "02"], "parentSpanID": ["", "01"], "traceID": ["t", "t"],
+                          "serviceName": ["front", "db"], "duration": [4000, 1000], "statusCode": [0, 0]})
+    assert _traces(spans).ts.tolist() == [1_700_000_001]

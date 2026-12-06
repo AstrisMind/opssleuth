@@ -11,8 +11,8 @@ from .rcaeval_loader import RawCaseTelemetry, iter_cases
 
 
 INJECTOR_PATTERNS: tuple[str, ...] = (
-    "stress-ng", "stress", "netem", "chaos", "inject_time", "fault_inject", "tc qdisc",
-    "tc", "inject", "fault",
+    "stress-ng", "stress", "netem", "chaos-mesh", "chaosblade", "chaos",
+    "inject_time", "fault_inject", "tc qdisc",
 )
 # Underscores and punctuation delimit telemetry tokens (e.g. cpu_netem_drops).
 _PATTERNS = {
@@ -30,8 +30,6 @@ def audit_and_scrub_case(raw: RawCaseTelemetry, gt: CaseGroundTruth) -> tuple[Ra
         raise ValueError(f"no recorded timestamps for case {raw.case_id}")
     start = int(min(f["ts"].min() for f in frames))
     end = int(max(f["ts"].max() for f in frames))
-    services = {s for f in frames for c in ("service", "caller", "callee") if c in f
-                for s in f[c].dropna().unique()}
     hits = set()
     dropped = set()
     bad_logs = pd.Series(False, index=logs.index) if logs is not None else None
@@ -51,9 +49,14 @@ def audit_and_scrub_case(raw: RawCaseTelemetry, gt: CaseGroundTruth) -> tuple[Ra
                 bad_logs |= mask
     clean_metrics = metrics.loc[~metrics["service"].isin(bad_services)].drop(columns=sorted(dropped))
     clean_logs = logs.loc[~bad_logs].copy() if logs is not None else None
+    value_cols = clean_metrics.columns.difference(["ts", "service"])
+    clean_metrics = clean_metrics.dropna(subset=value_cols, how="all")
+    services = {s for frame in (clean_metrics, clean_logs, traces) if frame is not None
+                for col in ("service", "caller", "callee") if col in frame
+                for s in frame[col].dropna().unique()}
     row = CaseAuditRow(
         case_id=gt.case_id, system=gt.system, dataset=gt.dataset, fault_group=gt.fault_group,
-        has_metrics=not metrics.empty, has_logs=logs is not None and not logs.empty,
+        has_metrics=not clean_metrics.empty, has_logs=clean_logs is not None and not clean_logs.empty,
         has_traces=traces is not None and not traces.empty, start_ts=start, end_ts=end,
         pre_fault_sec=gt.inject_ts - start, post_fault_sec=end - gt.inject_ts,
         service_count=len(services), injector_hits=sorted(hits),
