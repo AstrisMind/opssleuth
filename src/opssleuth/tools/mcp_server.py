@@ -1,0 +1,38 @@
+"""Expose the exact same bounded JSON payload as a single MCP text content block."""
+import asyncio
+from functools import wraps
+from inspect import signature
+import json
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import TextContent
+
+from opssleuth.telemetry.store import PrecomputedCaseStore
+from .core import TelemetryToolbox
+
+
+def _json_tool(method):
+    @wraps(method)
+    def call(*args, **kwargs):
+        return json.dumps(method(*args, **kwargs), ensure_ascii=False, allow_nan=False)
+
+    # Keep the Python tool's argument schema. Only the transport return type changes.
+    call.__signature__ = signature(method, eval_str=True).replace(return_annotation=str)
+    return call
+
+
+def create_mcp_server(store: PrecomputedCaseStore, case_id: str) -> FastMCP:
+    server = FastMCP("OpsSleuth")
+    toolbox = TelemetryToolbox(store, case_id)
+    for method in (toolbox.get_topology, toolbox.detect_anomalies, toolbox.query_metrics,
+                   toolbox.search_logs, toolbox.query_traces, toolbox.submit_report):
+        server.tool(structured_output=False)(_json_tool(method))
+    return server
+
+
+def invoke_mcp_tool(server: FastMCP, name: str, arguments: dict) -> dict:
+    """Synchronous parity driver; async consumers can await server.call_tool directly."""
+    blocks = asyncio.run(server.call_tool(name, arguments))
+    if len(blocks) != 1 or not isinstance(blocks[0], TextContent):
+        raise ValueError("expected one JSON text content block")
+    return json.loads(blocks[0].text)
