@@ -6,6 +6,9 @@ from opssleuth.schemas import TimeWindow
 from .precompute import PrecomputedCase
 
 
+INDEXED_MAGIC = b"opssleuth-cache-v1\n"
+
+
 class RetentionWindowError(ValueError):
     """A request fell outside the observed span."""
 
@@ -31,4 +34,19 @@ class PrecomputedCaseStore:
     def load(cls, path: Path) -> "PrecomputedCaseStore":
         """Load a trusted pickle created by the offline precompute CLI."""
         with path.open("rb") as stream:
-            return cls(pickle.load(stream))
+            if stream.read(len(INDEXED_MAGIC)) != INDEXED_MAGIC:
+                stream.seek(0)
+                return cls(pickle.load(stream))  # Original dictionary cache.
+            cases = {}
+            while length := stream.read(8):
+                if len(length) != 8:
+                    raise ValueError("truncated telemetry record header")
+                size = int.from_bytes(length, "big")
+                data = stream.read(size)
+                if len(data) != size:
+                    raise ValueError("truncated telemetry record")
+                pc = pickle.loads(data)
+                if not isinstance(pc, PrecomputedCase) or pc.case_id in cases:
+                    raise ValueError("invalid or duplicate telemetry record")
+                cases[pc.case_id] = pc
+            return cls(cases)

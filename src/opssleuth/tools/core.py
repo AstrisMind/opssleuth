@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from opssleuth.schemas import ReportPayload, TimeWindow
 from opssleuth.telemetry.store import PrecomputedCaseStore, RetentionWindowError
+from opssleuth.telemetry.windows import MetricBucketWindows
 from .truncation import TRUNCATED, enforce_token_budget, fits
 
 
@@ -27,30 +28,16 @@ def _unavailable(reason):
     return {"status": "unavailable", "reason": reason}
 
 
-class _MetricIndex:
+class _MetricIndex(MetricBucketWindows):
     """Array reductions merge bucket counts, means and sample variances, without pandas in a call."""
     def __init__(self, table):
-        pairs = list(zip(table.service, table.metric))
-        self.names = sorted(set(pairs))
-        self.ids = {pair: i for i, pair in enumerate(self.names)}
-        self.series = np.array([self.ids[pair] for pair in pairs], dtype=np.intp)
-        self.lo = table.min_ts.to_numpy(dtype=np.int64)
-        self.hi = table.max_ts.to_numpy(dtype=np.int64)
-        self.mid = self.lo + (self.hi - self.lo) // 2
+        super().__init__(table)
         self.count = table["count"].to_numpy(dtype=np.float64)
         self.mean = table["mean"].to_numpy(dtype=np.float64)
         self.maximum = table["max"].to_numpy(dtype=np.float64)
         self.p95 = table.p95.to_numpy(dtype=np.float64)
         std = table["std"].to_numpy(dtype=np.float64)
         self.within_ss = (self.count - 1) * std**2
-
-    def mask(self, window):
-        central = (self.mid >= window.start_ts) & (self.mid < window.end_ts)
-        overlaps = (self.hi >= window.start_ts) & (self.lo < window.end_ts)
-        # Fall back independently: a busy metric must not hide another metric's only observation.
-        has_midpoint = np.zeros(len(self.names), dtype=bool)
-        has_midpoint[self.series[central]] = True
-        return central | (overlaps & ~has_midpoint[self.series])
 
     def moments(self, window, *, variance=False):
         rows = self.mask(window)
