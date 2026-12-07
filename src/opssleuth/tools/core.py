@@ -19,8 +19,8 @@ def _number(value):
     return round(float(value), 6) if value is not None and isfinite(value) else None
 
 
-def _window_contains(row, window):
-    return window.start_ts <= row.min_ts and row.max_ts < window.end_ts
+def _overlaps(row, window):
+    return row.max_ts >= window.start_ts and row.min_ts < window.end_ts
 
 
 def _unavailable(reason):
@@ -36,6 +36,7 @@ class _MetricIndex:
         self.series = np.array([self.ids[pair] for pair in pairs], dtype=np.intp)
         self.lo = table.min_ts.to_numpy(dtype=np.int64)
         self.hi = table.max_ts.to_numpy(dtype=np.int64)
+        self.mid = self.lo + (self.hi - self.lo) // 2
         self.count = table["count"].to_numpy(dtype=np.float64)
         self.mean = table["mean"].to_numpy(dtype=np.float64)
         self.maximum = table["max"].to_numpy(dtype=np.float64)
@@ -44,7 +45,12 @@ class _MetricIndex:
         self.within_ss = (self.count - 1) * std**2
 
     def mask(self, window):
-        return (self.lo >= window.start_ts) & (self.hi < window.end_ts)
+        central = (self.mid >= window.start_ts) & (self.mid < window.end_ts)
+        overlaps = (self.hi >= window.start_ts) & (self.lo < window.end_ts)
+        # Fall back independently: a busy metric must not hide another metric's only observation.
+        has_midpoint = np.zeros(len(self.names), dtype=bool)
+        has_midpoint[self.series[central]] = True
+        return central | (overlaps & ~has_midpoint[self.series])
 
     def moments(self, window, *, variance=False):
         rows = self.mask(window)
@@ -78,6 +84,12 @@ class TelemetryToolbox:
         self.store, self.case_id, self.max_tokens = store, case_id, max_tokens
         self.case = store.get_case(case_id)
         self.metrics = _MetricIndex(self.case.metric_buckets)
+        self.services = sorted(set(self.case.services))
+        self.links = sorted(set(self.case.topology_edges))
+        self.parents, self.children = defaultdict(set), defaultdict(set)
+        for caller, callee in self.links:
+            self.children[caller].add(callee)
+            self.parents[callee].add(caller)
         self.logs = defaultdict(list)
         if self.case.log_templates is not None:
             for row in self.case.log_templates.itertuples(index=False):
@@ -105,23 +117,54 @@ class TelemetryToolbox:
                 break
         return result
 
-    def get_topology(self) -> dict:
-        result = {"status": "ok", "services": [], "edges": []}
-        # Interleave edges and services so a large service list can't crowd out all directions.
-        services, edges = self.case.services, self.case.topology_edges
-        history = []
-        for i in range(max(len(edges), len(services))):
-            for key, items in (("edges", edges), ("services", services)):
-                if i >= len(items):
-                    continue
-                item = items[i]
-                result[key].append({"caller": item[0], "callee": item[1]} if key == "edges" else item)
-                history.append(key)
-                if not fits(result, self.max_tokens):
-                    result["truncated"] = True
-                    while not fits(result, self.max_tokens):
-                        result[history.pop()].pop()
-                    return result
+    def get_topology(self, service: str | None = None, offset: int = 0) -> dict:
+        """Page through stable service records followed by edge records.
+
+        A service query follows each direction separately for up to two hops.
+        next_offset addresses this same filtered view, including isolated services.
+        """
+        if offset < 0:
+            return {"status": "error", "code": "INVALID_OFFSET"}
+        services, edges = self.services, self.links
+        if service is not None:
+            nodes = {service} if service in services else set()
+            selected = set()
+            for incoming, adjacency in ((True, self.parents), (False, self.children)):
+                frontier = nodes & {service}
+                for _ in range(2):
+                    following = set()
+                    for node in frontier:
+                        for peer in adjacency.get(node, ()):
+                            selected.add((peer, node) if incoming else (node, peer))
+                            following.add(peer)
+                    nodes.update(following)
+                    frontier = following
+            services, edges = sorted(nodes), sorted(selected)
+
+        size = len(services) + len(edges)
+        result = {"status": "ok", "services": [], "edges": [],
+                  "total_services": len(services), "total_edges": len(edges)}
+        for i in range(offset, size):
+            if i < len(services):
+                items, row = result["services"], services[i]
+            else:
+                caller, callee = edges[i-len(services)]
+                items, row = result["edges"], {"caller": caller, "callee": callee}
+            items.append(row)
+            if i + 1 < size:
+                result.update(truncated=True, next_offset=i + 1)
+            else:
+                result.pop("truncated", None)
+                result.pop("next_offset", None)
+            if not fits(result, self.max_tokens):
+                items.pop()
+                if i == offset:
+                    # Even an otherwise empty page cannot carry this single identifier.
+                    # Report it explicitly rather than silently skipping or looping forever.
+                    return {"status": "error", "code": "TOPOLOGY_ITEM_EXCEEDS_BUDGET",
+                            "next_offset": i + 1}
+                result.update(truncated=True, next_offset=i)
+                break
         return result
 
     def detect_anomalies(self, baseline_window: TimeWindow, target_window: TimeWindow,
@@ -176,7 +219,7 @@ class TelemetryToolbox:
         needle = pattern.casefold() if pattern else ""
         groups = {}
         for row in self.logs.get(service, ()):
-            if not _window_contains(row, window) or (level and row.level.casefold() != level.casefold()):
+            if not _overlaps(row, window) or (level and row.level.casefold() != level.casefold()):
                 continue
             body = (row.template + " " + row.sample).casefold()
             if needle and needle not in body:
@@ -223,18 +266,20 @@ class TelemetryToolbox:
         if not self.edges:
             return _unavailable("traces_not_collected")
         def summarize(window):
-            totals = defaultdict(lambda: [0, 0, 0., 0])
+            central, overlapping = {}, {}
             for row in self.edges:
-                if (service is not None and service not in (row.caller, row.callee)) or not _window_contains(row, window):
+                if (service is not None and service not in (row.caller, row.callee)) or not _overlaps(row, window):
                     continue
-                acc = totals[(row.caller, row.callee)]
+                mid = (row.min_ts + row.max_ts) // 2
+                which = central if window.start_ts <= mid < window.end_ts else overlapping
+                acc = which.setdefault((row.caller, row.callee), [0, 0, 0., 0])
                 acc[0] += row.error_count
                 acc[1] += row.known_status_count
                 if isfinite(row.p95_ms):
                     acc[2] += row.p95_ms * row.count
                     acc[3] += row.count
             return {key: (errors / known if known else None, latency / n if n else None)
-                    for key, (errors, known, latency, n) in totals.items()}
+                    for key, (errors, known, latency, n) in (overlapping | central).items()}
 
         base, target = summarize(baseline_window), summarize(target_window)
         rows = []

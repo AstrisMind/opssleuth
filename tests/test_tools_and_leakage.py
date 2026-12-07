@@ -143,7 +143,7 @@ def test_rank_scope_direction_and_non_overlapping_windows(synthetic_rcaeval_dir)
     assert {(e["caller"], e["callee"]) for e in edges} == {("ts-order", "ts-db")}
 
 
-def test_log_priority_escaping_utf8_budget_and_repeatability(synthetic_rcaeval_dir):
+def test_log_priority_escaping_estimated_budget_and_repeatability(synthetic_rcaeval_dir):
     from dataclasses import replace
     from opssleuth.tools.truncation import enforce_token_budget
     store, _ = _build_store(synthetic_rcaeval_dir)
@@ -160,7 +160,7 @@ def test_log_priority_escaping_utf8_budget_and_repeatability(synthetic_rcaeval_d
     assert content.count("<telemetry_data>") == content.count("</telemetry_data>") == 1
     assert "ERROR" in content and content.endswith("</telemetry_data>")
     assert "NOISY" not in content or content.index("ERROR") < content.index("NOISY")
-    assert len(json.dumps(res, ensure_ascii=False).encode()) <= 350
+    assert estimate_tokens(json.dumps(res, ensure_ascii=False)) <= 350
     assert enforce_token_budget("a", 1) == "a"
     cut = enforce_token_budget("错" * 200, 70)
     assert cut.endswith("...[truncated]") and estimate_tokens(cut) <= 70

@@ -126,7 +126,7 @@ def _traces(frame):
     frame = _with_ts(frame)
     cols = ["ts", "caller", "callee", "duration_ms", "error"]
     if "caller" in frame:
-        return frame[cols].copy()
+        return frame.loc[frame["caller"].ne(frame["callee"]), cols].copy()
     parents = frame[["traceID", "spanID", "serviceName"]].drop_duplicates(subset=["traceID", "spanID"]).rename(
         columns={"spanID": "parentSpanID", "serviceName": "caller"})
     edges = frame.merge(parents, on=["traceID", "parentSpanID"], validate="many_to_one")
@@ -136,7 +136,7 @@ def _traces(frame):
     numeric = pd.to_numeric(codes, errors="coerce").astype("Float64")
     textual = codes.astype("string").str.strip().str.upper().map({"OK": False, "ERROR": True})
     edges["error"] = numeric.ne(0).fillna(textual).astype("boolean")
-    return edges[cols]
+    return edges.loc[edges["caller"].ne(edges["callee"]), cols]
 
 
 def iter_cases(raw_dir: Path, datasets: tuple[str, ...]) -> Iterator[tuple[RawCaseTelemetry, CaseGroundTruth]]:

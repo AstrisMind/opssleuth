@@ -68,6 +68,7 @@ def _aggregate_traces(traces):
     if traces is None or traces.empty:
         return None
     valid = traces.dropna(subset=["ts", "caller", "callee"])
+    valid = valid.loc[valid["caller"].ne(valid["callee"])]
     if valid.empty:
         return None
     grouped = _minutes(valid).groupby(["minute", "caller", "callee"], observed=True)
@@ -81,8 +82,8 @@ def _aggregate_traces(traces):
 def precompute_case(scrubbed: RawCaseTelemetry) -> PrecomputedCase:
     """Each summary carries inclusive observed min/max seconds, not padded minute bounds.
 
-    A query with half-open bounds can include it iff both observations lie inside.
-    This also permits the first and last partial minute of a recording to be used.
+    The tool layer uses these bounds for midpoint selection or overlap fallback.
+    The hard case boundary remains half-open and independent of bucket alignment.
     """
     metrics = _aggregate_metrics(scrubbed.metrics)
     logs = _aggregate_logs(scrubbed.logs)
