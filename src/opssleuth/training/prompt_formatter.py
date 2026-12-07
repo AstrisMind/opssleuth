@@ -1,0 +1,76 @@
+"""One normalization and tokenization path for LangGraph messages and TRL examples."""
+from collections.abc import Mapping
+from copy import deepcopy
+import json
+
+
+class PromptFormatter:
+    def __init__(self, system_prompt: str, tool_schemas: list[dict], enable_thinking: bool = False):
+        if enable_thinking is not False:
+            raise ValueError("thinking must be disabled at template rendering time")
+        self.system_prompt = system_prompt
+        self.tool_schemas = deepcopy(tool_schemas)
+        self.enable_thinking = False
+
+    @staticmethod
+    def _message(message):
+        if not isinstance(message, Mapping):
+            message = message.model_dump()  # LangChain BaseMessage
+        role = message.get("role") or message.get("type")
+        role = {"human": "user", "ai": "assistant"}.get(role, role)
+        if role not in {"system", "user", "assistant", "tool"}:
+            raise ValueError("unrecognized message role")
+        data = message.get("data", message)  # serialized LangChain message envelope
+        out = {"role": role, "content": deepcopy(data.get("content") or "")}
+        if role == "tool":
+            for key in ("name", "tool_call_id"):
+                if data.get(key) is not None:
+                    out[key] = data[key]
+        if role == "assistant":
+            calls = data.get("tool_calls") or data.get("additional_kwargs", {}).get("tool_calls")
+            if calls:
+                out["tool_calls"] = []
+                for call in calls:
+                    function = call.get("function", call)
+                    args = function.get("arguments", function.get("args", {}))
+                    if isinstance(args, str):
+                        args = json.loads(args)
+                    if not isinstance(args, dict):
+                        raise ValueError("tool arguments must be a JSON object")
+                    # Native templates render argument order. Never sort sampled JSON, even inside windows.
+                    args = json.loads(json.dumps(args, ensure_ascii=False, allow_nan=False))
+                    normalized = {"type": "function",
+                                  "function": {"name": function["name"], "arguments": args}}
+                    if call.get("id") is not None:
+                        normalized["id"] = call["id"]
+                    out["tool_calls"].append(normalized)
+        return out
+
+    def from_langgraph_messages(self, lg_messages: list[dict]) -> list[dict]:
+        return [self._message(m) for m in lg_messages]
+
+    def _encode(self, messages, tokenizer, add_generation_prompt=False):
+        encoded = tokenizer.apply_chat_template(messages, tools=self.tool_schemas, tokenize=True,
+                                               add_generation_prompt=add_generation_prompt,
+                                               enable_thinking=False)
+        if isinstance(encoded, Mapping):
+            encoded = encoded["input_ids"]
+        if hasattr(encoded, "tolist"):
+            encoded = encoded.tolist()
+        if not all(isinstance(i, int) for i in encoded):
+            raise ValueError("expected one unbatched sequence of token ids")
+        return list(encoded)
+
+    def format_messages(self, messages: list[dict], tokenizer, add_generation_prompt: bool = False) -> list[int]:
+        system = {"role": "system", "content": self.system_prompt}
+        normalized = self.from_langgraph_messages(messages)
+        if normalized and normalized[0] == system:
+            normalized = normalized[1:]
+        if any(m["role"] == "system" for m in normalized):
+            raise ValueError("unexpected system message")
+        if len(self._encode([system], tokenizer)) > 1200:
+            raise ValueError("system prompt and tool schemas exceed 1200 tokens")
+        ids = self._encode([system, *normalized], tokenizer, add_generation_prompt)
+        if len(ids) >= 6000:
+            raise ValueError("trajectory must stay below 6000 tokens")
+        return ids
