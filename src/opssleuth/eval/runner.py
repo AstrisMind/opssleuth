@@ -129,7 +129,8 @@ def evaluate_experiment(experiment_id: str, store: PrecomputedCaseStore, labels:
     Refuse existing results with resume=False. Use a new directory for a new experiment.
     """
     methods = {"#1": run_fixed_sop_episode, "#2": run_single_agent_episode,
-               "#3": run_multi_agent_episode, "#4": run_single_agent_episode}
+               "#3": run_multi_agent_episode, "#4": run_single_agent_episode,
+               "#5": run_single_agent_episode, "#6": run_single_agent_episode}
     if experiment_id not in methods or not isfinite(max_cost_rmb) or max_cost_rmb < 0:
         raise ValueError("invalid experiment or cost limit")
     if not seeds or any(type(s) is not int for s in seeds) or len(set(seeds)) != len(seeds):

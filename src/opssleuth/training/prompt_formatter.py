@@ -90,3 +90,37 @@ def set_qwen_training_template(tok, directory):
             tok.chat_template = stable
             return tok
     raise ValueError("Qwen3 template not recognized by the locked TRL registry")
+
+
+def action_token_spans(messages, formatter, tokenizer):
+    """Render rollout and SFT action boundaries through the same append-only template."""
+    ids, mask = [], []
+    def extend(rendered, role):
+        if rendered[:len(ids)] != ids:
+            raise ValueError("chat template rewrote an earlier token prefix")
+        mask.extend([role] * (len(rendered) - len(ids)))
+        ids.extend(rendered[len(ids):])
+
+    for pos, message in enumerate(messages):
+        # Qwen wraps consecutive results in one user block. Only the complete
+        # suffix is append-only; an intermediate tool would render a spurious EOS.
+        if (message["role"] == "tool" and pos+1 < len(messages)
+                and messages[pos+1]["role"] == "tool"):
+            continue
+        if message["role"] == "assistant":
+            # The assistant header is supplied by the environment, not sampled by the policy.
+            extend(formatter.format_messages(messages[:pos], tokenizer,
+                                             add_generation_prompt=True), 0)
+        rendered = formatter.format_messages(messages[:pos+1], tokenizer)
+        assistant = message["role"] == "assistant"
+        end = len(rendered)
+        if assistant and getattr(tokenizer, "eos_token_id", None) is not None:
+            # Qwen stops sampling at EOS. TRL supplies trailing template whitespace
+            # in the next tool suffix; it must never count toward the policy loss.
+            while end > len(ids) and not tokenizer.decode(rendered[end-1:end]).strip():
+                end -= 1
+            if not end or rendered[end-1] != tokenizer.eos_token_id:
+                end = len(rendered)
+        extend(rendered[:end], int(assistant))
+        extend(rendered, 0)
+    return ids, mask

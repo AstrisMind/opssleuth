@@ -149,13 +149,22 @@ def inputs(cache_dir, manifest, n, seed, synthetic):
 
 
 class FixtureTokenizer:
-    """Deterministic UTF-8 test codec, not a Qwen tokenizer. Never used by the trainer."""
+    """Deterministic UTF-8 test codec; never used to train model weights."""
+    def __init__(self, compact_schemas=False):
+        self.compact_schemas = compact_schemas
+
     def apply_chat_template(self, messages, tools=None, tokenize=True, add_generation_prompt=False,
                             enable_thinking=False, **kwargs):
         if enable_thinking or not tokenize:
             raise ValueError("fixture codec expects non-thinking tokenized input")
         wire = lambda obj: json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        parts = [wire(tools)] if tools else []
+        # In synthetic-only SFT checks, treat the unchanged production schema as
+        # a single fixture prefix instead of charging its JSON at one token/byte.
+        if tools and self.compact_schemas:
+            from hashlib import sha256
+            parts = [sha256(wire(tools).encode()).hexdigest()]
+        else:
+            parts = [wire(tools)] if tools else []
         for m in messages:
             parts.extend(["<" + m["role"] + ">", wire({k:v for k,v in m.items() if k != "role"}), "\n"])
         if add_generation_prompt:

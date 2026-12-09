@@ -131,10 +131,11 @@ def test_cli_all_four_mock_methods(corpus, tmp_path, monkeypatch):
         pytest.fail("offline mock tried to construct live infrastructure")
     monkeypatch.setattr(OpenAICompatChatClient, "__init__", forbidden)
     monkeypatch.setattr(LangfuseTracer, "__init__", forbidden)
-    for exp in ("#1", "#2", "#3", "#4"):
+    for exp in ("#1", "#2", "#3", "#4", "#5", "#6"):
         out = tmp_path / exp
         cli(monkeypatch, "--mock", "--exp", exp, "--cache-dir", tmp_path / "cache", "--manifest",
-            tmp_path / "manifest.json", "--out-dir", out, "--seeds", "0,1")
+            tmp_path / "manifest.json", "--out-dir", out, "--seeds", "0,1", "--checkpoint-id", "fixture")
+        assert json.loads((out / "run_config.json").read_text())["parameters"]["checkpoint_id"] == "fixture"
         s = json.loads((out / "summary.json").read_text())
         assert s["mode"] == "mock" and s["split"] == "dev"
         assert s["overall"]["total_cost_rmb"] == 0 and s["overall"]["n_cases"] == len(ids)

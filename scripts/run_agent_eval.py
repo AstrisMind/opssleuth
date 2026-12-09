@@ -26,7 +26,8 @@ def _source_identity():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exp", required=True, choices=("#1", "#2", "#3", "#4"))
+    parser.add_argument("--exp", required=True, choices=("#1", "#2", "#3", "#4", "#5", "#6"))
+    parser.add_argument("--checkpoint-id", help="immutable evaluated checkpoint identifier")
     parser.add_argument("--split", choices=("dev", "test_id", "test_cross_system"), default="dev")
     parser.add_argument("--allow-sealed-test", action="store_true")
     parser.add_argument("--mock", action="store_true", help="deterministic offline script, zero API charges")
@@ -39,7 +40,7 @@ def main():
                         help="stop before the next episode at this cumulative spend (one episode may exceed it)")
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
-    parser.add_argument("--model", help="default: Qwen/Qwen3-1.7B for #4, Qwen/Qwen3.5-35B-A3B otherwise")
+    parser.add_argument("--model", help="default: Qwen/Qwen3-1.7B for #4/#5/#6, Qwen/Qwen3.5-35B-A3B otherwise")
     parser.add_argument("--price-per-1m-prompt-rmb", type=float)
     parser.add_argument("--price-per-1m-completion-rmb", type=float)
     parser.add_argument("--temperature", type=float, help="#1: 0; #2-4: 0.7 by default")
@@ -70,7 +71,7 @@ def main():
         key = os.environ.get(args.api_key_env)
         if not key:
             parser.error(f"missing API key environment variable: {args.api_key_env}")
-        model = args.model or ("Qwen/Qwen3-1.7B" if args.exp == "#4" else "Qwen/Qwen3.5-35B-A3B")
+        model = args.model or ("Qwen/Qwen3-1.7B" if args.exp in ("#4", "#5", "#6") else "Qwen/Qwen3.5-35B-A3B")
         def factory(seed):
             return OpenAICompatChatClient(args.base_url, key, model, *prices, temperature=temperature, seed=seed)
         tracer = LangfuseTracer() if args.langfuse else None
@@ -85,8 +86,11 @@ def main():
         digests = {cid: {k: ref[2] for k, ref in index[cid].items()} for cid in ids}
         provenance = {"split": args.split, "manifest_sha256": manifest.sha256, "source_sha256": _source_identity(),
                       "selected_cache_sha256": sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()}
+        if args.checkpoint_id is not None:
+            provenance["checkpoint_id"] = args.checkpoint_id
+        phase = "phase3" if args.exp in ("#5", "#6") else "phase2"
         mode = "mock" if args.mock else "live"
-        out = args.out_dir or Path("runs/phase2") / args.split / mode / args.exp[1:]
+        out = args.out_dir or Path("runs") / phase / args.split / mode / args.exp[1:]
         summary = evaluate_experiment(args.exp, store, labels, ids, factory, out, seeds, args.max_cost_rmb,
                                       args.resume, tracer, run_config=provenance)
     except (ValueError, OSError, BudgetExceededError, UnknownSpendError) as exc:

@@ -6,6 +6,7 @@ from opssleuth.schemas import CaseGroundTruth, TimeWindow
 from opssleuth.telemetry.anonymizer import ServiceAnonymizer
 from opssleuth.telemetry.store import PrecomputedCaseStore
 from opssleuth.tools.core import TelemetryToolbox
+from .prompt_formatter import action_token_spans
 from .episode import TelemetryEpisode, episode_windows, _observed_services  # re-export for Phase 1 callers
 
 
@@ -52,34 +53,6 @@ class OpsSleuthRolloutEnv(TelemetryEpisode):
 
     def token_trajectory(self, formatter, tokenizer) -> tuple[list[int], list[int]]:
         """Mark actual token ranges of these replayed actions; TRL masks sampled GPU IDs itself."""
-        ids, mask = [], []
-        def extend(rendered, role):
-            if rendered[:len(ids)] != ids:
-                raise ValueError("chat template rewrote an earlier token prefix")
-            mask.extend([role] * (len(rendered) - len(ids)))
-            ids.extend(rendered[len(ids):])
-
-        for pos, message in enumerate(self.messages):
-            # Qwen wraps consecutive results in one user block. Only the complete
-            # suffix is append-only; an intermediate tool would render a spurious EOS.
-            if (message["role"] == "tool" and pos+1 < len(self.messages)
-                    and self.messages[pos+1]["role"] == "tool"):
-                continue
-            if message["role"] == "assistant":
-                # The assistant header is supplied by the environment, not sampled by the policy.
-                extend(formatter.format_messages(self.messages[:pos], tokenizer,
-                                                 add_generation_prompt=True), 0)
-            rendered = formatter.format_messages(self.messages[:pos+1], tokenizer)
-            assistant = message["role"] == "assistant"
-            end = len(rendered)
-            if assistant and getattr(tokenizer, "eos_token_id", None) is not None:
-                # Qwen stops sampling at EOS. TRL supplies trailing template whitespace
-                # in the next tool suffix; it must never count toward the policy loss.
-                while end > len(ids) and not tokenizer.decode(rendered[end-1:end]).strip():
-                    end -= 1
-                if not end or rendered[end-1] != tokenizer.eos_token_id:
-                    end = len(rendered)
-            extend(rendered[:end], int(assistant))
-            extend(rendered, 0)
+        ids, mask = action_token_spans(self.messages, formatter, tokenizer)
         self.env_token_mask = mask.copy()
         return ids, mask
