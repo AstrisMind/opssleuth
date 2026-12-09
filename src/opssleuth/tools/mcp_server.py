@@ -5,6 +5,8 @@ from inspect import signature
 import json
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.tools import Tool
+from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
 from mcp.types import TextContent
 
 from opssleuth.telemetry.store import PrecomputedCaseStore
@@ -21,13 +23,22 @@ def _json_tool(method):
     return call
 
 
+class _JsonArguments(FuncMetadata):
+    def pre_parse_json(self, data):
+        # This client already sends typed JSON. A service named "null" or a
+        # log pattern "[]" is text, never a second layer of serialized JSON.
+        return data
+
+
 def create_mcp_server(store: PrecomputedCaseStore, case_id: str) -> FastMCP:
-    server = FastMCP("OpsSleuth")
+    tools = []
     toolbox = TelemetryToolbox(store, case_id)
     for method in (toolbox.get_topology, toolbox.detect_anomalies, toolbox.query_metrics,
                    toolbox.search_logs, toolbox.query_traces, toolbox.submit_report):
-        server.tool(structured_output=False)(_json_tool(method))
-    return server
+        tool = Tool.from_function(_json_tool(method), structured_output=False)
+        tool.fn_metadata = _JsonArguments(**dict(tool.fn_metadata))
+        tools.append(tool)
+    return FastMCP("OpsSleuth", tools=tools)
 
 
 def invoke_mcp_tool(server: FastMCP, name: str, arguments: dict) -> dict:

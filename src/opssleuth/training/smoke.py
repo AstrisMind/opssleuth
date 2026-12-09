@@ -12,12 +12,11 @@ from opssleuth.schemas import CaseGroundTruth
 from opssleuth.telemetry.cache_io import read_subset
 from opssleuth.telemetry.precompute import precompute_case
 from opssleuth.telemetry.store import PrecomputedCaseStore
+from .episode import SYSTEM
 from .env import OpsSleuthRolloutEnv
 from .prompt_formatter import PromptFormatter
 
 
-SYSTEM = ("You are a read-only SRE. Inspect telemetry before diagnosing. Call IDs are tc1, tc2, etc. "
-          "Use evidence_refs for actual observations. End with submit_report.")
 TOOLS = ("detect_anomalies", "get_topology", "query_metrics", "query_traces", "search_logs", "submit_report")
 
 
@@ -104,7 +103,9 @@ class TRLTools:
 
 
 def _args(variables):
-    return {k: v for k, v in variables.items() if k != "self" and v is not None}
+    # Preserve invalid nulls on required/non-nullable arguments for the shared validator.
+    optional = {"baseline_window", "target_window", "window", "scope", "level", "pattern"}
+    return {k: v for k, v in variables.items() if k != "self" and (v is not None or k not in optional)}
 
 
 def check_rollout_masks(ids, masks, completions):

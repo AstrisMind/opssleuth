@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from opssleuth.training.smoke import dry_run
+from opssleuth.training.prompt_formatter import set_qwen_training_template
 
 
 def tokenizer_for(args):
@@ -13,19 +14,8 @@ def tokenizer_for(args):
     source = str(args.tokenizer_dir) if args.tokenizer_dir else args.model
     tok = AutoTokenizer.from_pretrained(source, local_files_only=args.dry_run or bool(args.tokenizer_dir),
                                        trust_remote_code=False)
-    # Share TRL's matching prefix-preserving Qwen3 template between inference and training.
-    # Only its formatting is selected here; thinking is always disabled natively at render time.
-    if args.template_dir:
-        directory = args.template_dir
-    else:
-        directory = Path(distribution("trl").locate_file("trl/chat_templates"))
-    for name in ("qwen3", "qwen3_v2"):
-        original = (directory / f"{name}.jinja").read_text(encoding="utf-8")
-        stable = (directory / f"{name}_training.jinja").read_text(encoding="utf-8")
-        if tok.chat_template.strip() in {original.strip(), stable.strip()}:
-            tok.chat_template = stable
-            return tok
-    raise ValueError("Qwen3 template not recognized by the locked TRL registry")
+    directory = args.template_dir or Path(distribution("trl").locate_file("trl/chat_templates"))
+    return set_qwen_training_template(tok, directory)
 
 
 def main():

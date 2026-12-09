@@ -4,6 +4,10 @@ from copy import deepcopy
 import json
 
 
+class ContextBudgetExceeded(ValueError):
+    """The next append would exceed the trajectory's context limit."""
+
+
 class PromptFormatter:
     def __init__(self, system_prompt: str, tool_schemas: list[dict], enable_thinking: bool = False):
         if enable_thinking is not False:
@@ -72,5 +76,17 @@ class PromptFormatter:
             raise ValueError("system prompt and tool schemas exceed 1200 tokens")
         ids = self._encode([system, *normalized], tokenizer, add_generation_prompt)
         if len(ids) >= 6000:
-            raise ValueError("trajectory must stay below 6000 tokens")
+            raise ContextBudgetExceeded("trajectory must stay below 6000 tokens")
         return ids
+
+
+def set_qwen_training_template(tok, directory):
+    # Share TRL's matching prefix-preserving Qwen3 template between inference and training.
+    # Only its formatting is selected here; thinking is always disabled natively at render time.
+    for name in ("qwen3", "qwen3_v2"):
+        original = (directory / f"{name}.jinja").read_text(encoding="utf-8")
+        stable = (directory / f"{name}_training.jinja").read_text(encoding="utf-8")
+        if tok.chat_template.strip() in {original.strip(), stable.strip()}:
+            tok.chat_template = stable
+            return tok
+    raise ValueError("Qwen3 template not recognized by the locked TRL registry")

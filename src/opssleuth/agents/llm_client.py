@@ -13,7 +13,7 @@ import httpx
 from opssleuth.eval.scorer import ToolCallRecord
 from opssleuth.schemas import ReportPayload
 from opssleuth.tools.truncation import estimate_tokens
-from opssleuth.training.prompt_formatter import PromptFormatter
+from opssleuth.training.prompt_formatter import ContextBudgetExceeded, PromptFormatter
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ def _json(obj):
 def _prompt_budget(messages, tools):
     estimated = estimate_tokens(_json([messages, tools]))
     if estimated >= 5999:
-        raise ValueError("estimated chat prompt exceeds trajectory budget")
+        raise ContextBudgetExceeded("estimated chat prompt exceeds trajectory budget")
     return estimated
 
 
@@ -106,7 +106,9 @@ def _wire_messages(messages):
         msg = PromptFormatter._message(message)
         for call in msg.get("tool_calls", []):
             function = call["function"]
-            function["arguments"] = _json(function["arguments"])
+            # Qwen renders string arguments verbatim, but dicts via native tojson
+            # (with spaces). These bytes must match training before API transport.
+            function["arguments"] = json.dumps(function["arguments"], ensure_ascii=False, allow_nan=False)
         result.append(msg)
     return result
 

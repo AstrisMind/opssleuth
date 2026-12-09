@@ -7,20 +7,9 @@ from opssleuth.agents.llm_client import AgentRunOutput, ChatModelClient
 from opssleuth.eval.scorer import ToolCallRecord
 from opssleuth.schemas import ReportPayload, TimeWindow
 from opssleuth.telemetry.store import PrecomputedCaseStore
-from opssleuth.telemetry.windows import default_windows
 from opssleuth.tools.core import TelemetryToolbox
 from opssleuth.tools.truncation import TRUNCATED, estimate_tokens
-from opssleuth.training.env import _observed_services
-
-
-def episode_windows(store, case_id, base_w, targ_w):
-    if (base_w is None) != (targ_w is None):
-        raise ValueError("provide both windows or neither")
-    if base_w is None:
-        return default_windows(store.get_case(case_id).retention_window)
-    for w in (base_w, targ_w):
-        store.check_window(case_id, w)
-    return base_w, targ_w
+from opssleuth.training.episode import _observed_services, episode_windows
 
 
 def report_tool_schema():
@@ -39,7 +28,8 @@ def tool_record(call_id, name, args, reply):
 
 
 def was_truncated(reply):
-    return bool(reply.get("truncated") or TRUNCATED in reply.get("content", "")
+    return bool(reply.get("truncated") or TRUNCATED.strip() in reply.get("content", "")
+                or "…[truncated]" in reply.get("content", "")
                 or reply.get("code") == "TOPOLOGY_ITEM_EXCEEDS_BUDGET")
 
 
