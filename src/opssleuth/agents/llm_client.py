@@ -117,9 +117,10 @@ class OpenAICompatChatClient:
     def __init__(self, base_url: str, api_key: str, model: str,
                  price_per_1m_prompt_rmb: float = 0.0, price_per_1m_completion_rmb: float = 0.0,
                  temperature: float = 0.0, timeout_sec: float = 60.0,
-                 transport: httpx.BaseTransport | None = None):
+                 transport: httpx.BaseTransport | None = None, seed: int | None = None):
         if not all(isfinite(n) and n >= 0 for n in (price_per_1m_prompt_rmb, price_per_1m_completion_rmb)):
             raise ValueError("token prices must be nonnegative and finite")
+        self.seed = seed
         self.base_url, self.api_key, self.model = base_url.rstrip("/"), api_key, model
         self.price_per_1m_prompt_rmb = price_per_1m_prompt_rmb
         self.price_per_1m_completion_rmb = price_per_1m_completion_rmb
@@ -131,6 +132,8 @@ class OpenAICompatChatClient:
         body = {"model": self.model, "messages": history, "temperature": self.temperature,
                 "max_tokens": min(1024, 5999 - estimated), "enable_thinking": False,
                 "chat_template_kwargs": {"enable_thinking": False}}
+        if self.seed is not None:
+            body["seed"] = self.seed
         if tools:
             body["tools"] = tools
         start = perf_counter()
