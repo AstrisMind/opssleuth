@@ -9,9 +9,11 @@ requires-python = ">=3.11,<3.13"
 dependencies = [
     "pydantic>=2.7", "duckdb>=1.1", "pandas>=2.2", "pyarrow>=16",
     "drain3>=0.9.11", "mcp>=1.12,<2", "numpy>=1.26",
+    "langgraph>=0.2.60", "langchain-core>=0.3.30", "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
+observability = ["langfuse>=2.50"]
 gpu = [
     "torch; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "transformers; sys_platform == 'linux' and platform_machine == 'x86_64'",
