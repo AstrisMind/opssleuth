@@ -191,15 +191,15 @@ def test_oversized_specialist_turn_is_charged_and_returned_as_a_compact_gap(case
 
 
 
-def test_status_only_trace_probe_cannot_ground_a_guessed_citation(cases):
+def test_status_only_log_probe_cannot_ground_a_guessed_citation(cases):
     store, gt, _ = cases
     def respond(messages, tools):
         if any(t["function"]["name"] == "submit_report" for t in tools):
             payload = report(gt.root_cause_service)
-            payload["evidence_refs"][0].update(tool_call_id="tc_lead_4", signal="trace")
+            payload["evidence_refs"][0].update(tool_call_id="tc_lead_3", signal="log")
             return msg(call("submit_report", payload=payload))
         return msg()
     run = run_multi_agent_episode(store, gt.case_id, ScriptedChatClient(respond))
-    trace = next(r for r in run.tool_calls if r.tool_call_id == "tc_lead_4")
-    assert trace.tool_name == "query_traces" and trace.status == "ok"
+    probe = next(r for r in run.tool_calls if r.tool_call_id == "tc_lead_3")
+    assert probe.tool_name == "search_logs" and probe.status == "ok" and not probe.services_mentioned
     assert run.report is not None and not score_trajectory(run.report, run.tool_calls, gt).evidence_valid

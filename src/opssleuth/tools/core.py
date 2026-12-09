@@ -105,10 +105,11 @@ class TelemetryToolbox:
         return result
 
     def get_topology(self, service: str | None = None, offset: int = 0) -> dict:
-        """Page through stable service records followed by edge records.
+        """Page through services and directed edges. The global view lists services first.
 
-        A service query follows each direction separately for up to two hops.
-        next_offset addresses this same filtered view, including isolated services.
+        A focused view follows each direction for up to two hops and lists edges
+        before services, so a single page can show dependencies even for a hub.
+        Treat next_offset as an opaque cursor for the same view and service.
         """
         if offset < 0:
             return {"status": "error", "code": "INVALID_OFFSET"}
@@ -131,12 +132,14 @@ class TelemetryToolbox:
         size = len(services) + len(edges)
         result = {"status": "ok", "services": [], "edges": [],
                   "total_services": len(services), "total_edges": len(edges)}
+        edge_start = len(services) if service is None else 0
+        service_start = 0 if service is None else len(edges)
         for i in range(offset, size):
-            if i < len(services):
-                items, row = result["services"], services[i]
-            else:
-                caller, callee = edges[i-len(services)]
+            if edge_start <= i < edge_start + len(edges):
+                caller, callee = edges[i - edge_start]
                 items, row = result["edges"], {"caller": caller, "callee": callee}
+            else:
+                items, row = result["services"], services[i - service_start]
             items.append(row)
             if i + 1 < size:
                 result.update(truncated=True, next_offset=i + 1)

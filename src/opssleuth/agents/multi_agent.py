@@ -22,7 +22,7 @@ from opssleuth.training.production_schemas import production_schemas
 
 
 Modality = Literal["metric", "log", "trace"]
-TOOLS = {"metric": "query_metrics", "log": "search_logs", "trace": "query_traces"}
+TOOLS = {"metric": ("query_metrics", "detect_anomalies"), "log": ("search_logs",), "trace": ("query_traces",)}
 SELECT = {"type": "function", "function": {"name": "select_suspects",
           "description": "Select up to three observed services and state the hypotheses to test.",
           "parameters": {"type": "object", "properties": {
@@ -91,6 +91,59 @@ def _reply(identifier, name, result):
     return {"role": "tool", "name": name, "tool_call_id": identifier, "content": _json(result)}
 
 
+def _neighborhood(topology, suspects, probe):
+    """Build a bounded two-hop brief from public pages, preserving caller -> callee direction."""
+    edges, neighbors, incomplete = {}, {}, False
+    selected = set(suspects)
+
+    def include(row):
+        nonlocal incomplete
+        key = row["caller"], row["callee"]
+        if key in edges:
+            return
+        new_nodes = [n for n in dict.fromkeys(key) if n not in selected and n not in neighbors]
+        # Reserve context for windows, trace/metric evidence, findings and schemas.
+        if estimate_tokens(_json([list(edges.values()) + [row], list(neighbors) + new_nodes])) > 1500:
+            incomplete = True
+            return
+        edges[key] = row
+        neighbors.update(dict.fromkeys(new_nodes))
+
+    if was_truncated(topology):
+        for service in suspects:
+            offset = seen_edges = 0
+            for _ in range(8):
+                page = probe("get_topology", service=service, **({"offset": offset} if offset else {}))
+                if page.get("status") != "ok":
+                    incomplete = True
+                returned = page.get("edges", [])
+                for row in returned:
+                    include(row)
+                seen_edges += len(returned)
+                if seen_edges == page.get("total_edges"):
+                    break  # Remaining service names add no directed connections.
+                cursor = page.get("next_offset")
+                if cursor is None:
+                    incomplete |= bool(page.get("truncated"))
+                    break
+                if cursor <= offset:
+                    incomplete = True
+                    break
+                offset = cursor
+            else:
+                incomplete = True
+    else:
+        rows = topology.get("edges", [])
+        for start, end in (("caller", "callee"), ("callee", "caller")):
+            frontier = selected
+            for _ in range(2):
+                adjacent = [row for row in rows if row[start] in frontier]
+                for row in adjacent:
+                    include(row)
+                frontier = {row[end] for row in adjacent}
+    return {"edges": list(edges.values()), "neighbors": list(neighbors), "neighborhood_incomplete": incomplete}
+
+
 def _triage(box, base, target, client):
     records, observations = [], []
 
@@ -116,21 +169,26 @@ def _triage(box, base, target, client):
     visible = _distinct_strings(ranked + topology.get("services", []) +
                                 [e[k] for e in topology.get("edges", []) for k in ("caller", "callee")])
     logs = probe("search_logs", availability_only=True, service=next(iter(visible), ""), window=target, top_k=1)
-    traces = probe("query_traces", availability_only=True, **windows, top_k=1)
+    traces = probe("query_traces", **windows, top_k=5)
+    trace_id = records[-1].tool_call_id
+    trace_edges = traces.get("edges", [])
+    endpoints = [row[k] for row in trace_edges for k in ("callee", "caller")]
+    visible = _distinct_strings(visible + endpoints)
     status = {m: r["status"] for m, r in zip(TOOLS, (metrics, logs, traces))}
     # Empty result rows are a supported query; only the public status signals a missing modality.
     available = [m for m in TOOLS if status[m] != "unavailable"]
     period = {"baseline_window": base.model_dump(), "target_window": target.model_dump()}
     messages = _session("Select up to three observed suspects; explain what the specialists should test.",
-                        {**period, "evidence": observations[:2], "probe_status": status})
+                        {**period, "evidence": [p for p in observations if p["name"] != "search_logs"], "probe_status": status})
     assistant, stats = _turn(client, messages, [SELECT])
     calls = assistant.get("tool_calls", [])
     args = (calls[0]["function"]["arguments"] if len(calls) == 1 and
             calls[0]["function"]["name"] == "select_suspects" else {})
-    suspects = [s for s in _distinct_strings(args.get("suspects")) if s in visible][:3] or ranked[:3]
+    suspects = [s for s in _distinct_strings(args.get("suspects")) if s in visible][:3] or _distinct_strings(ranked + endpoints)[:3]
     hypotheses = [enforce_token_budget(h, 60) for h in _distinct_strings(args.get("hypotheses"))[:3]]
-    edges = [e for e in topology.get("edges", []) if e["caller"] in suspects or e["callee"] in suspects]
-    brief = {**period, "suspects": suspects, "hypotheses": hypotheses, "edges": edges,
+    brief = {**period, "suspects": suspects, "hypotheses": hypotheses,
+             **_neighborhood(topology, suspects, probe),
+             "ranked_traces": [{**row, "tool_call_id": trace_id} for row in trace_edges],
              "ranked_metrics": [{"service": r["service"], "metric": r["metric"], "score": r["score"],
                                  "tool_call_id": "tc_lead_2"}
                                 for r in metrics.get("anomalies", []) if r["service"] in suspects]}
@@ -144,9 +202,9 @@ def _triage(box, base, target, client):
 
 
 def _investigate(modality, brief, box, base, target, client, steps):
-    name = TOOLS[modality]
-    schemas = [s for s in production_schemas() if s["function"]["name"] == name]
-    messages = _session(f"Inspect {modality} evidence for the suspects and their immediate neighbors. "
+    allowed = TOOLS[modality]
+    schemas = [s for s in production_schemas() if s["function"]["name"] in allowed]
+    messages = _session(f"Inspect {modality} evidence for the suspects and the neighbors in the directed two-hop topology. "
                         "Use the given windows. Return a concise finding, citing your tool IDs, and note "
                         "conflicts or gaps. Only the lead may submit a report.", brief)
     # The public action API supplies the same argument validation, defaults, bounded replies,
@@ -188,7 +246,7 @@ def _investigate(modality, brief, box, base, target, client, steps):
                 messages.append(_reply(call["id"], action, {"status": "error", "code": "EPISODE_TERMINATED"}))
                 continue
             identifier = call["id"] = f"tc_{modality}_{len(records)+1}"
-            if action != name:
+            if action not in allowed:
                 reply = {"status": "error", "code": "SPECIALIST_TOOL_DENIED"}
                 record = tool_record(identifier, action, args, reply)
             else:
