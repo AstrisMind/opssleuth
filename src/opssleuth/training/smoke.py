@@ -98,6 +98,7 @@ class TRLTools:
             payload: Object with status, root_cause (service/fault_type/confidence), backup_candidates,
                 evidence_refs (tool_call_id/service/signal/observation), observed_facts, next_readonly_checks,
                 and suggested_remediation.
+                root_cause.confidence + sum(backup_candidates[].confidence) <= 1.0. fault_type: Use cpu|mem|disk|delay|loss|socket only when clear; otherwise or for code faults use null.
         """
         return self._env.call_tool("submit_report", {"payload": payload})
 

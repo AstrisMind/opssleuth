@@ -25,21 +25,24 @@ class EvidenceRef(BaseModel):
 Confidence = Annotated[float, Field(ge=0, le=1)]
 
 
+CONFIDENCE_BUDGET = "root_cause.confidence + sum(backup_candidates[].confidence) <= 1.0"
+
+
 class RootCausePrediction(BaseModel):
     service: str | None
-    fault_type: str | None
-    confidence: Confidence
+    fault_type: str | None = Field(description="Use cpu|mem|disk|delay|loss|socket only when clear; otherwise or for code faults use null.")
+    confidence: Confidence = Field(description=CONFIDENCE_BUDGET)
 
 
 class BackupCandidate(BaseModel):
     service: str
-    confidence: Confidence
+    confidence: Confidence = Field(description=CONFIDENCE_BUDGET)
 
 
 class ReportPayload(BaseModel):
     status: Literal["diagnosed", "insufficient_evidence"]
     root_cause: RootCausePrediction
-    backup_candidates: list[BackupCandidate] = Field(max_length=2)
+    backup_candidates: list[BackupCandidate] = Field(max_length=2, description=CONFIDENCE_BUDGET)
     evidence_refs: list[EvidenceRef]
     observed_facts: list[str]
     next_readonly_checks: list[str]

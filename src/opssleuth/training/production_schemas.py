@@ -112,6 +112,6 @@ def production_schemas():
                                                                             '(tool_call_id/service/signal/observation), '
                                                                             'observed_facts, '
                                                                             'next_readonly_checks, and '
-                                                                            'suggested_remediation.'}},
+                                                                            'suggested_remediation. ''root_cause.confidence + sum(backup_candidates[].confidence) <= 1.0. fault_type: Use cpu|mem|disk|delay|loss|socket only when clear; otherwise or for code faults use null.'}},
                                   'required': ['payload']},
                    'return': {'type': 'string'}}}]
