@@ -186,12 +186,20 @@ def _triage(box, base, target, client):
             calls[0]["function"]["name"] == "select_suspects" else {})
     suspects = [s for s in _distinct_strings(args.get("suspects")) if s in visible][:3] or _distinct_strings(ranked + endpoints)[:3]
     hypotheses = [enforce_token_budget(h, 60) for h in _distinct_strings(args.get("hypotheses"))[:3]]
+    first_focused = len(records)
     brief = {**period, "suspects": suspects, "hypotheses": hypotheses,
              **_neighborhood(topology, suspects, probe),
              "ranked_traces": [{**row, "tool_call_id": trace_id} for row in trace_edges],
              "ranked_metrics": [{"service": r["service"], "metric": r["metric"], "score": r["score"],
                                  "tool_call_id": "tc_lead_2"}
                                 for r in metrics.get("anomalies", []) if r["service"] in suspects]}
+    # Focused pages are audit data. Later sessions receive only the bounded brief;
+    # credit each page only for its own retained edges.
+    retained = {(row["caller"], row["callee"]) for row in brief["edges"]}
+    for i in range(first_focused, len(records)):
+        page = observations[i]["result"]
+        shown = {(e["caller"], e["callee"]) for e in page.get("edges", [])} & retained
+        records[i] = replace(records[i], services_mentioned={node for edge in shown for node in edge})
     messages.append(assistant)
     for i, call in enumerate(calls, 1):
         call["id"] = f"triage_selection_{i}"
@@ -310,7 +318,8 @@ def run_multi_agent_episode(store: PrecomputedCaseStore, case_id: str, client: C
         calls = assistant.get("tool_calls", [])
         report = None
         records = [*triage.records, *(r for b in branches for r in b.records)]
-        truncated = any(p["tool_truncated"] for p in triage.lead_evidence) or any(b.truncated for b in branches)
+        truncated = (triage.brief["neighborhood_incomplete"] or any(p["tool_truncated"] for p in triage.lead_evidence)
+                     or any(b.truncated for b in branches))
         if len(calls) == 1 and calls[0]["function"]["name"] == "submit_report":
             call = calls[0]
             args = call["function"]["arguments"]

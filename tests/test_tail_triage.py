@@ -8,7 +8,8 @@ from opssleuth.agents.fixed_sop import run_fixed_sop_episode
 from opssleuth.agents.llm_client import ScriptedChatClient
 from opssleuth.agents.multi_agent import run_multi_agent_episode
 from opssleuth.data.rcaeval_loader import RawCaseTelemetry
-from opssleuth.schemas import TimeWindow
+from opssleuth.observability.replay import build_episode_record
+from opssleuth.schemas import CaseGroundTruth, TimeWindow
 from opssleuth.telemetry.precompute import precompute_case
 from opssleuth.telemetry.store import PrecomputedCaseStore
 from opssleuth.tools.truncation import estimate_tokens
@@ -119,3 +120,36 @@ def test_large_star_reaches_edge_records_before_focused_probe_budget_runs_out(st
     brief = json.loads(run.metadata["specialist_messages"]["trace"][1]["content"])
     assert 1 < len(focused) <= 8 and brief["neighborhood_incomplete"]
     assert brief["edges"] and all(e["callee"] == TAIL and e["caller"] in leaves for e in brief["edges"])
+
+
+
+def test_focused_page_credits_only_its_edges_delivered_to_the_model(star_store):
+    case_store, leaves = star_store
+
+    def respond(messages, tools):
+        action = tools[0]["function"]["name"]
+        if action == "select_suspects":
+            return response(action, suspects=[TAIL], hypotheses=[])
+        if action == "submit_report":
+            return response(action, payload={
+                "status": "diagnosed", "root_cause": {"service": TAIL, "fault_type": "code", "confidence": .5},
+                "backup_candidates": [], "evidence_refs": [], "observed_facts": ["trace"],
+                "next_readonly_checks": [], "suggested_remediation": ""})
+        return response()
+
+    run = run_multi_agent_episode(case_store, CID, ScriptedChatClient(respond), BASE, TARGET)
+    brief = json.loads(run.metadata["specialist_messages"]["trace"][1]["content"])
+    included = {(edge["caller"], edge["callee"]) for edge in brief["edges"]}
+    pages = {p["tool_call_id"]: p["result"] for p in run.metadata["lead_probes"]}
+    focused = [c for c in run.tool_calls if c.tool_name == "get_topology" and c.args]
+    raw_names = {v for c in focused for edge in pages[c.tool_call_id]["edges"] for v in edge.values()}
+    messages = json.dumps([run.messages, run.metadata["specialist_messages"]])
+    # The tool served this service but the bounded brief removed it from every model context.
+    hidden = next(leaf for leaf in leaves if leaf in raw_names and leaf not in messages)
+    truth = CaseGroundTruth(case_id=CID, system="train_ticket", dataset="RE3", root_cause_service=hidden,
+                            fault_type="code", fault_group="synthetic star", inject_ts=60)
+    assert build_episode_record("#3", 0, run, truth, []).failure_category == "truncated_or_buried"
+    assert run.metadata["any_truncated"] and brief["neighborhood_incomplete"]
+    for call in focused:
+        on_page = {(e["caller"], e["callee"]) for e in pages[call.tool_call_id]["edges"]}
+        assert call.services_mentioned == {v for edge in on_page & included for v in edge}

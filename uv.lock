@@ -2139,7 +2139,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.1" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "langchain-core", specifier = ">=0.3.30" },
-    { name = "langfuse", marker = "extra == 'observability'", specifier = ">=2.50" },
+    { name = "langfuse", marker = "extra == 'observability'", specifier = "==5.3.0" },
     { name = "langgraph", specifier = ">=0.2.60" },
     { name = "mcp", specifier = ">=1.12,<2" },
     { name = "numpy", specifier = ">=1.26" },
