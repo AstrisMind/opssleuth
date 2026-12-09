@@ -41,6 +41,10 @@ def main():
     p.add_argument("--template-dir", type=Path, help="template registry extracted from the locked TRL wheel")
     p.add_argument("--model", default="Qwen/Qwen3-1.7B")
     p.add_argument("--cases", type=int, choices=range(10, 21), default=10, help="distinct real cases for GPU")
+    p.add_argument("--num-generations", type=int, default=4, choices=range(2, 9),
+                   help="sampled completions per training case during GPU smoke")
+    p.add_argument("--allow-any-24gb-gpu", action="store_true",
+                   help="accept a single BF16 GPU with 22 to 25.5 GiB in place of an RTX 4090")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--use-liger", action="store_true")
     p.add_argument("--loss-type", default="dr_grpo", choices=["dr_grpo"])

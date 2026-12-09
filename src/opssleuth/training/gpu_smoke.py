@@ -1,4 +1,4 @@
-"""Opt-in, single-4090 GRPO smoke. No CUDA/accelerator imports on the CPU path."""
+"""Opt-in, single-device 24 GiB GRPO smoke. No CUDA/accelerator imports on the CPU path."""
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from importlib.metadata import version
@@ -11,6 +11,38 @@ from time import perf_counter
 from .env import OpsSleuthRolloutEnv
 from .prompt_formatter import PromptFormatter
 from .smoke import SYSTEM, TRLTools, check_rollout_masks, inputs, tool_schemas
+
+
+def is_terminal_tool_message(msg: dict) -> bool:
+    return msg.get("name") == "submit_report" or '"EPISODE_TERMINATED"' in str(msg.get("content", ""))
+
+
+def _episode_tool_count(messages: list[dict]) -> int:
+    """Parallel requests rejected by the environment still appear in the sampled transcript."""
+    turns = [m for m in messages if m.get("role") == "assistant"]
+    if len(turns) > 8:
+        raise ValueError("actual trajectory exceeded the eight-turn gate")
+    return sum(len(m.get("tool_calls") or []) for m in turns)
+
+
+def _check_gpu_hardware(name: str, memory_bytes: int, allow_any: bool) -> None:
+    gib = memory_bytes / 2**30
+    if allow_any:
+        if not 22 <= gib <= 25.5:
+            raise RuntimeError("hardware gate requires 22 to 25.5 GiB of device memory")
+    elif "4090" not in name or not 23 <= gib <= 25:
+        raise RuntimeError("hardware gate requires a 24 GiB RTX 4090")
+
+
+def check_lora_step_gate(global_step: int, loss: float, b_nonzero: bool,
+                         zero_var_ratio: float) -> tuple[bool, str | None]:
+    if global_step != 1 or not isfinite(loss):
+        raise RuntimeError("did not observe one finite LoRA training step")
+    if b_nonzero:
+        return True, None
+    if zero_var_ratio == 1.:
+        return False, "all_groups_zero_variance"
+    raise RuntimeError("LoRA weights did not change despite nonzero reward variance")
 
 
 @contextmanager
@@ -62,6 +94,65 @@ def _device_peak(torch):
             raise RuntimeError("whole-device VRAM sampler failed") from errors[0]
 
 
+class _ToolResamplingGate:
+    """Map native TRL 1.19 continuation rows back to their environment before sampling."""
+    def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, logprobs,
+                        sampling_mask, images, multimodal_fields):
+        self._has_sampling_mask = sampling_mask is not None
+        self._loop_histories = completions
+        self._pending_rows = []
+        try:
+            return super()._tool_call_loop(prompts, prompt_ids, completion_ids, completions,
+                                           logprobs, sampling_mask, images, multimodal_fields)
+        finally:
+            self._loop_histories = None
+            self._pending_rows.clear()
+
+    def _get_tool_suffix_ids(self, tool_messages):
+        suffix = super()._get_tool_suffix_ids(tool_messages)
+        if self._loop_histories is not None:
+            # Native TRL has already appended these exact message objects to the
+            # original completion. Its subsequent overlength rollback removes them.
+            last = tool_messages[-1]
+            for history, proxy in zip(self._loop_histories, self.environments, strict=True):
+                if history[-1] is last:
+                    done = proxy._env.terminated or any(is_terminal_tool_message(m) for m in tool_messages)
+                    self._pending_rows.append((history, last, done))
+                    break
+            else:
+                raise RuntimeError("native TRL tool message has no matching environment")
+        return suffix
+
+    def _generate_single_turn(self, prompt_ids, images, multimodal_fields, num_generations,
+                              has_tool_images=False):
+        self._turn += 1
+        if self._turn == 1:
+            return super()._generate_single_turn(prompt_ids, images, multimodal_fields, num_generations)
+        if images or multimodal_fields or has_tool_images or num_generations != 1:
+            raise RuntimeError("unexpected modality or resampling in the text-only tool loop")
+        # TRL preserves row order but rolls back the messages of overlong histories.
+        # Check object identity; token suffixes (and even full histories) may collide.
+        remaining = [done for history, message, done in self._pending_rows
+                     if history[-1] is message]
+        self._pending_rows.clear()
+        if len(remaining) != len(prompt_ids):
+            raise RuntimeError("native TRL resampling rows did not match recorded tool histories")
+        active = [i for i, done in enumerate(remaining) if self._turn <= 8 and not done]
+        outputs = [[] for _ in prompt_ids]
+        probs = [[] for _ in prompt_ids]  # vLLM always returns completion log probabilities.
+        sampling = [[] for _ in prompt_ids] if self._has_sampling_mask else None
+        if active:
+            new, logp, candidates = super()._generate_single_turn(
+                [prompt_ids[i] for i in active], None, {}, 1)
+            if (candidates is not None) != self._has_sampling_mask:
+                raise RuntimeError("sampling mask mode changed during rollout")
+            for j, i in enumerate(active):
+                outputs[i], probs[i] = new[j], logp[j]
+                if candidates is not None:
+                    sampling[i] = candidates[j]
+        return outputs, probs, sampling
+
+
 def run_gpu(args, tokenizer) -> dict:
     """Train only on manifest-selected train rows; fail a gate rather than emit a success report."""
     import torch
@@ -74,8 +165,7 @@ def run_gpu(args, tokenizer) -> dict:
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 or torch.cuda.device_count() != 1:
         raise RuntimeError("this single-device smoke requires exactly one visible CUDA GPU")
     props = torch.cuda.get_device_properties(0)
-    if "4090" not in props.name or not 23 <= props.total_memory / 2**30 <= 25:
-        raise RuntimeError("hardware gate requires a 24 GiB RTX 4090")
+    _check_gpu_hardware(props.name, props.total_memory, args.allow_any_24gb_gpu)
     if not torch.cuda.is_bf16_supported():
         raise RuntimeError("BF16 is required")
     if not 10 <= args.cases <= 20 or args.loss_type != "dr_grpo":
@@ -94,55 +184,17 @@ def run_gpu(args, tokenizer) -> dict:
     dataset = Dataset.from_list([{"case_id": cid, "seed": args.seed+i, "prompt": [
         {"role": "system", "content": SYSTEM}, {"role": "user", "content": ""}]}
         for i, cid in enumerate(sorted(store.cases))])
-    n = 2 * len(dataset)
+    g = args.num_generations
+    n = g * len(dataset)
     lengths, rewards = [], defaultdict(list)
-    actions = tool_tokens = largest_tool = 0
+    actions = tool_tokens = largest_tool = max_tool_calls = 0
     coverage = Counter()
 
-    class CheckedTrainer(GRPOTrainer):
+    class CheckedTrainer(_ToolResamplingGate, GRPOTrainer):
         """Keep native 1.19 GRPO token sampling/masks, suppress a new model turn after termination."""
-        def _get_tool_suffix_ids(self, tool_messages):
-            suffix = super()._get_tool_suffix_ids(tool_messages)
-            if any(m["name"] == "submit_report" for m in tool_messages):
-                self._terminal_suffixes.add(tuple(suffix))
-            return suffix
-
-        def _generate_single_turn(self, prompt_ids, images, multimodal_fields, num_generations,
-                                  has_tool_images=False):
-            self._turn += 1
-            if self._turn == 1:
-                return super()._generate_single_turn(prompt_ids, images, multimodal_fields, num_generations)
-            if images or multimodal_fields or has_tool_images or num_generations != 1:
-                raise RuntimeError("unexpected modality or resampling in the text-only tool loop")
-            # TRL appends its tokenized tool suffix without retokenizing the preceding prefix.
-            # It normally asks for another action even after submit_report. Preserve the actual
-            # tool suffix and let that sequence end with zero additional sampled action tokens.
-            active = [i for i, ids in enumerate(prompt_ids) if self._turn <= 8
-                      and not any(tuple(ids[-len(s):]) == s for s in self._terminal_suffixes)]
-            self._terminal_suffixes.clear()
-            outputs = [[] for _ in prompt_ids]
-            probs = [[] for _ in prompt_ids]  # vLLM always returns completion log probabilities.
-            sampling = [[] for _ in prompt_ids] if self._has_sampling_mask else None
-            if active:
-                new, logp, candidates = super()._generate_single_turn(
-                    [prompt_ids[i] for i in active], None, {}, 1)
-                if (candidates is not None) != self._has_sampling_mask:
-                    raise RuntimeError("sampling mask mode changed during rollout")
-                for j, i in enumerate(active):
-                    outputs[i], probs[i] = new[j], logp[j]
-                    if candidates is not None:
-                        sampling[i] = candidates[j]
-            return outputs, probs, sampling
-
-        def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, logprobs,
-                            sampling_mask, images, multimodal_fields):
-            self._has_sampling_mask = sampling_mask is not None
-            return super()._tool_call_loop(prompts, prompt_ids, completion_ids, completions,
-                                           logprobs, sampling_mask, images, multimodal_fields)
-
         def _generate(self, prompts):
-            nonlocal actions, tool_tokens, largest_tool
-            self._turn, self._terminal_suffixes = 0, set()
+            nonlocal actions, tool_tokens, largest_tool, max_tool_calls
+            self._turn = 0
             expected = [formatter.format_messages(p, tokenizer, add_generation_prompt=True) for p in prompts]
             if any(len(ids) + self.max_completion_length >= 6000 for ids in expected):
                 raise ValueError("generation budget could exceed the 6000-token trajectory gate")
@@ -158,9 +210,7 @@ def run_gpu(args, tokenizer) -> dict:
                 if lengths[-1] >= 6000:
                     raise ValueError("actual trajectory exceeded the token gate")
                 coverage[proxy._env.effective_gt.case_id] += 1
-                turns = [m for m in messages if m.get("role") == "assistant"]
-                if len(turns) > 8 or sum(len(m.get("tool_calls") or []) for m in turns) > 8:
-                    raise ValueError("actual trajectory exceeded the eight-turn/action gate")
+                max_tool_calls = max(max_tool_calls, _episode_tool_count(messages))
 
                 # Compare every zero-masked token run to the tokenizer's native tool suffix;
                 # all remaining tokens must be sampled actions (mask=1).
@@ -193,7 +243,7 @@ def run_gpu(args, tokenizer) -> dict:
 
     config = GRPOConfig(
         output_dir=str(args.out_dir / "trainer"), max_steps=1, per_device_train_batch_size=1,
-        gradient_accumulation_steps=n, generation_batch_size=n, num_generations=2,
+        gradient_accumulation_steps=n, generation_batch_size=n, num_generations=g,
         loss_type=args.loss_type, bf16=True, gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         model_init_kwargs={"dtype": "bfloat16"}, beta=0., use_liger_kernel=args.use_liger,
@@ -218,25 +268,27 @@ def run_gpu(args, tokenizer) -> dict:
         result = trainer.train()
         torch.cuda.synchronize()
         elapsed = perf_counter() - begin
-        if (trainer.state.global_step != 1 or not isfinite(result.training_loss)
-                or not any(p.detach().count_nonzero().item() for p in b_weights)):
-            raise RuntimeError("did not observe one finite training step changing LoRA weights")
+        b_nonzero = any(p.detach().count_nonzero().item() for p in b_weights)
     if peak["bytes"] >= 23 * 2**30:
         raise RuntimeError(f"whole-device VRAM gate failed: {peak['bytes'] / 2**30:.3f} GiB")
-    if (source != "train" or coverage != Counter({c: 2 for c in store.cases})
-            or set(rewards) != set(coverage) or any(len(v) != 2 for v in rewards.values())
+    if (source != "train" or coverage != Counter({c: g for c in store.cases})
+            or set(rewards) != set(coverage) or any(len(v) != g for v in rewards.values())
             or len(lengths) != n or not actions or not tool_tokens):
         raise RuntimeError("incomplete real-case groups, missing actions, or no observed masked tool outputs")
+    zero_var_ratio = sum(len(set(v)) == 1 for v in rewards.values()) / len(rewards)
+    changed, zero_grad_reason = check_lora_step_gate(
+        trainer.state.global_step, result.training_loss, b_nonzero, zero_var_ratio)
     rate = n * 3600 / elapsed
     gpu_cost = 6 * args.weekly_rollouts * args.hourly_rmb / rate
     return dict(mode="gpu", source=source, model=args.model, gpu=props.name, trl=version("trl"),
                 episodes=n, distinct_cases=len(dataset), gpu_update_steps=1, lora_rank=32, loss_type=args.loss_type,
-                lora_weights_changed=True, token_id_parity=True, action_tokens=actions, tool_tokens=tool_tokens,
+                lora_weights_changed=changed, zero_grad_reason=zero_grad_reason, num_generations=g,
+                max_tool_calls_in_episode=max_tool_calls, token_id_parity=True, action_tokens=actions, tool_tokens=tool_tokens,
                 system_schema_tokens=system_tokens, max_tool_content_tokens=largest_tool,
                 max_trajectory_tokens=max(lengths), mean_prompt_completion_tokens=sum(lengths)/n,
                 training_loss=float(result.training_loss), training_seconds=elapsed, trajectories_per_hour=rate,
                 mean_reward=sum(sum(v) for v in rewards.values())/n,
-                zero_variance_group_ratio=sum(v[0] == v[1] for v in rewards.values())/len(rewards),
+                zero_variance_group_ratio=zero_var_ratio,
                 peak_vram_mb=peak["bytes"]/2**20, peak_memory_source=peak["source"],
                 peak_memory_poll_seconds=peak["poll_seconds"], peak_vram_note=(
                     "Whole-device sample plus PyTorch max reserved; short external allocator peaks between polls may be missed."),
