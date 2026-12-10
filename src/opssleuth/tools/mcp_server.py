@@ -31,8 +31,11 @@ class _JsonArguments(FuncMetadata):
 
 
 def create_mcp_server(store: PrecomputedCaseStore, case_id: str) -> FastMCP:
+    return mcp_server_for_toolbox(TelemetryToolbox(store, case_id))
+
+
+def mcp_server_for_toolbox(toolbox: TelemetryToolbox) -> FastMCP:
     tools = []
-    toolbox = TelemetryToolbox(store, case_id)
     for method in (toolbox.get_topology, toolbox.detect_anomalies, toolbox.query_metrics,
                    toolbox.search_logs, toolbox.query_traces, toolbox.submit_report):
         tool = Tool.from_function(_json_tool(method), structured_output=False)

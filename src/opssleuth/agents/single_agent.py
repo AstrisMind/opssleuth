@@ -14,7 +14,7 @@ from opssleuth.agents.llm_client import AgentRunOutput, ChatModelClient
 from opssleuth.schemas import TimeWindow
 from opssleuth.telemetry.store import PrecomputedCaseStore
 from opssleuth.tools.core import TelemetryToolbox
-from opssleuth.tools.mcp_server import create_mcp_server, invoke_mcp_tool
+from opssleuth.tools.mcp_server import mcp_server_for_toolbox, invoke_mcp_tool
 from opssleuth.tools.truncation import estimate_tokens
 from opssleuth.training.episode import SYSTEM, TelemetryEpisode, episode_windows
 from opssleuth.training.production_schemas import production_schemas
@@ -93,12 +93,12 @@ def run_single_agent_episode(store: PrecomputedCaseStore, case_id: str, client: 
         raise ValueError("unknown tool transport")
     base, target = episode_windows(store, case_id, base_w, targ_w)
     box = TelemetryToolbox(store, case_id)
-    invoke = None
+    episode = TelemetryEpisode(box, base, target, max_turns)
     if tool_transport == "mcp":
-        server = create_mcp_server(store, case_id)
+        server = mcp_server_for_toolbox(episode.toolbox)
         def invoke(name, args):
             return invoke_mcp_tool(server, name, args)
-    episode = TelemetryEpisode(box, base, target, max_turns, invoke)
+        episode.invoke = invoke
     schemas = production_schemas()
     budget = _Budget(schemas, local_qwen_tokenizer())
     stats, unpublished = [], []

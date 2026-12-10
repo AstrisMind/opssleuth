@@ -276,3 +276,26 @@ def test_estimated_budget_allows_ascii_history_through_submission(monkeypatch):
     result, sent, _ = run([inspect] * 3 + [turn(("submit_report", {"payload": REPORT}))])
     assert len(sent) == 4 and result.report is not None
     assert result.metadata["budget_check"] == "estimated_tokens_with_margin"
+
+
+@pytest.mark.parametrize("transport", ["direct", "mcp"])
+def test_countdown_inside_tool_results(transport):
+    from test_tool_query_regressions import _large_case
+    from opssleuth.telemetry.store import PrecomputedCaseStore
+    from opssleuth.schemas import TimeWindow
+    from opssleuth.tools.truncation import estimate_tokens
+
+    case, _ = _large_case()
+    actions = iter([turn(("get_topology", {}), ("search_logs", {"service": "missing"})),
+                    turn(("get_topology", {"offset": -1})),
+                    turn(("submit_report", {"payload": REPORT}))])
+    out = run_single_agent_episode(PrecomputedCaseStore({case.case_id: case}), case.case_id,
+        ScriptedChatClient(lambda *_: next(actions)), TimeWindow(start_ts=0, end_ts=60),
+        TimeWindow(start_ts=60, end_ts=61), max_turns=4, tool_transport=transport)
+    wires = [m["content"] for m in out.messages if m["role"] == "tool"]
+    page, missing, invalid, submit = map(json.loads, wires)
+    assert page["truncated"] and [r["status"] for r in (page, missing, invalid)] == ["ok", "unavailable", "error"]
+    assert [(r["call_id"], r["calls_remaining"]) for r in (page, missing, invalid)] == [
+        ("tc1", 3), ("tc2", 2), ("tc3", 1)]
+    assert submit["status"] == "accepted" and "calls_remaining" not in submit
+    assert max(map(estimate_tokens, wires)) <= 350

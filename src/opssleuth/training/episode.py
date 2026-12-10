@@ -1,5 +1,5 @@
 """Label-free action history and tool dispatch shared by serving and rollout replay."""
-from copy import deepcopy
+from copy import copy, deepcopy
 from functools import lru_cache
 from inspect import signature
 import json
@@ -14,7 +14,8 @@ from opssleuth.tools.core import TelemetryToolbox
 from .prompt_formatter import PromptFormatter
 
 SYSTEM = ("You are a read-only SRE. Inspect telemetry before diagnosing. Call IDs are tc1, tc2, etc. "
-          "Use evidence_refs for actual observations. End with submit_report.")
+          "Use evidence_refs for actual observations. End with submit_report. "
+          "When calls_remaining is 1, call submit_report immediately.")
 TOOLS = frozenset({"get_topology", "detect_anomalies", "query_metrics", "search_logs",
                    "query_traces", "submit_report"})
 
@@ -79,7 +80,11 @@ class TelemetryEpisode:
     def __init__(self, toolbox, base, target, max_turns=8, invoke=None):
         if type(max_turns) is not int or not 1 <= max_turns <= 8:
             raise ValueError("require 1 to 8 turns")
-        self.toolbox, self.invoke, self.max_turns = toolbox, invoke, max_turns
+        # Leave room for the JSON call metadata, including specialist-prefixed IDs.
+        # Budget before pagination/log truncation so cursors and evidence stay accurate.
+        self.toolbox = copy(toolbox)
+        self.toolbox.max_tokens = min(toolbox.max_tokens, 350 - 16)
+        self.invoke, self.max_turns = invoke, max_turns
         self.baseline_window, self.target_window = base, target
         self.report, self.terminated, self.turns = None, False, 0
         self.tool_calls = []
@@ -119,6 +124,8 @@ class TelemetryEpisode:
         status = status if status in {"ok", "unavailable"} else ("ok" if status == "accepted" else "error")
         self.tool_calls.append(ToolCallRecord(identifier, name, recorded_args, status,
                                              _observed_services(name, action, reply)))
+        if name != "submit_report":
+            reply = {**reply, "call_id": identifier, "calls_remaining": self.max_turns - len(self.tool_calls)}
         if name == "submit_report" or len(self.tool_calls) >= self.max_turns:
             self.terminated = True
         return json.dumps(reply, ensure_ascii=False, allow_nan=False)
