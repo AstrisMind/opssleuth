@@ -86,7 +86,8 @@ class TelemetryEpisode:
         self.messages = [{"role": "user", "content": (
             f"Investigate baseline [{base.start_ts},{base.end_ts}) and target "
             f"[{target.start_ts},{target.end_ts}). Cite call IDs tc1, tc2, ... in order. "
-            "Use submit_report to finish.")}]
+            f"Tool call budget: {max_turns} total, including submit_report. "
+            f"At most {max_turns - 1} investigative calls; reserve the final call for submit_report.")}]
 
     def _execute(self, identifier, name, action, malformed=False):
         recorded_args = action

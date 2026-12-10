@@ -260,3 +260,19 @@ def test_local_serving_preflight_rejects_stock_qwen_accepts_training_template():
         check_serving_tokenizer(candidate, trained)
     candidate.chat_template = trained.chat_template
     check_serving_tokenizer(candidate, trained)
+
+
+@pytest.mark.parametrize("limit", [1, 3, 8])
+def test_first_prompt_reserves_report_call(limit):
+    _, sent, _ = run([turn(("submit_report", {"payload": REPORT}))], max_turns=limit)
+    prompt = sent[0][0][1]["content"]
+    assert f"Tool call budget: {limit} total, including submit_report." in prompt
+    assert f"At most {limit - 1} investigative calls" in prompt
+
+
+def test_estimated_budget_allows_ascii_history_through_submission(monkeypatch):
+    monkeypatch.setattr("opssleuth.agents.single_agent.local_qwen_tokenizer", lambda: None)
+    inspect = turn(("get_topology", {}), text="Check latency. " * 140)
+    result, sent, _ = run([inspect] * 3 + [turn(("submit_report", {"payload": REPORT}))])
+    assert len(sent) == 4 and result.report is not None
+    assert result.metadata["budget_check"] == "estimated_tokens_with_margin"

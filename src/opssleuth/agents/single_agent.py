@@ -1,6 +1,7 @@
 """LangGraph #2/#4, using the same label-free episode as training."""
 from copy import copy, deepcopy
 from functools import lru_cache
+from math import ceil
 import json
 from pathlib import Path
 from time import perf_counter
@@ -53,16 +54,14 @@ def check_serving_tokenizer(candidate, trained):
         raise ValueError("serving token IDs differ from training")
 
 
-def _byte_bound(messages):
-    """Upper bound on Qwen byte-BPE IDs after the system prefix (including framing).
-
-    UTF-8 bytes bound the number of byte-BPE tokens. Counting the JSON envelope
-    also covers escaped argument strings; 96 extra bytes/message and 64/call
-    cover Qwen's role, disabled thinking, tool-response and tool-call delimiters.
-    """
-    return sum(96 + 64 * len(m.get("tool_calls", [])) +
-               len(json.dumps(m, ensure_ascii=False, allow_nan=False).encode())
-               for m in messages)
+def _estimated_tokens(messages):
+    """Approximate appended wire tokens when the native tokenizer is unavailable."""
+    total = 0
+    for message in messages:
+        wire = json.dumps(message, ensure_ascii=False, allow_nan=False)
+        # Allow 10% for BPE variation plus role and tool-call framing.
+        total += ceil(1.1 * estimate_tokens(wire)) + 12 + 8 * len(message.get("tool_calls", []))
+    return total
 
 
 class _Budget:
@@ -74,9 +73,9 @@ class _Budget:
         if self.tok is not None:
             return len(self.formatter.format_messages(messages, self.tok, add_generation_prompt=generate))
         # 1,200 is the verified native upper bound for this fixed system/schema pair.
-        size = 1200 + _byte_bound(messages[1:]) + (64 if generate else 0)
+        size = 1200 + _estimated_tokens(messages[1:]) + (64 if generate else 0)
         if size >= 6000:
-            raise ContextBudgetExceeded("trajectory exceeds the conservative 6000-token budget")
+            raise ContextBudgetExceeded("trajectory exceeds the estimated 6000-token budget")
         return size
 
 
@@ -138,7 +137,7 @@ def run_single_agent_episode(store: PrecomputedCaseStore, case_id: str, client: 
         # With the native template the assistant EOS is followed by a newline
         # added by the environment, not sampled. Charge it with the tool suffix.
         suffix_length = (total_length - state["assistant_length"] + int(bool(suffix))
-                         if budget.tok is not None else _byte_bound(suffix))
+                         if budget.tok is not None else _estimated_tokens(suffix))
         if current.prompt_tokens + current.completion_tokens + suffix_length >= 6000:
             raise ContextBudgetExceeded("model generation and final tool suffix exceed the 6000-token budget")
         episode = staged
@@ -159,7 +158,7 @@ def run_single_agent_episode(store: PrecomputedCaseStore, case_id: str, client: 
     metadata = {"any_truncated": any(was_truncated(json.loads(m["content"])) for m in messages
                                      if m["role"] == "tool"),
                 "turns": episode.turns, "tool_transport": tool_transport,
-                "budget_check": "native_qwen3" if budget.tok is not None else "qwen3_utf8_upper_bound"}
+                "budget_check": "native_qwen3" if budget.tok is not None else "estimated_tokens_with_margin"}
     if budget_stop:
         metadata.update(termination_reason="context_budget", unpublished_tool_calls=unpublished)
     metadata["llm_calls"] = len(stats)

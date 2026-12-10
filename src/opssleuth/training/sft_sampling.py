@@ -116,7 +116,7 @@ def sample_sft_trajectories(store, labels, train_case_ids, client_factory, out_d
     config = dict(version=1, split="train", manifest_sha256=manifest.sha256, case_ids=ids,
                   seed_base=seed_base, target_per_case=target_per_case, max_attempts_per_case=max_attempts_per_case,
                   max_total_accepted=max_total_accepted, clients=identities, parameters=run_config or {},
-                  tokenizer="native" if tok is not None else "byte_bound")
+                  tokenizer="native" if tok is not None else "estimated_tokens_with_margin")
     fingerprint = sha256(json.dumps(config, sort_keys=True, allow_nan=False).encode()).hexdigest()
     out = Path(out_dir)
     out.mkdir(exist_ok=True, parents=True)
