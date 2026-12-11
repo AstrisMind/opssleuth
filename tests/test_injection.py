@@ -72,3 +72,31 @@ def test_budget_between_arms_and_no_repeat_on_resume(tmp_path):
     r=evaluate(10)
     assert r["overall"]["total_cost_rmb"]==4 and len(calls)==4
     assert evaluate(10)==r and len(calls)==4
+
+def test_host_prefers_ranked_nonroot_across_seeds():
+    from test_tool_query_regressions import _large_case
+    case,names=_large_case()
+    from test_replay_and_observability import gt
+    truth=gt().model_copy(update={"case_id":case.case_id,"root_cause_service":names[-1]})
+    box=TelemetryToolbox(PrecomputedCaseStore({case.case_id:case}),case.case_id)
+    ranked=box.detect_anomalies(*default_windows(case.retention_window))["anomalies"]
+    expected=next(r["service"] for r in ranked if r["service"]!=truth.root_cause_service)
+    assert {inj.build_injected_case(case,truth,"handoff_tag",s)[2] for s in range(6)}=={expected}
+
+
+def test_live_client_roundtrip_without_network(monkeypatch):
+    import runpy
+    import httpx
+    from argparse import Namespace
+    mod=runpy.run_path("scripts/eval_injection.py")
+    monkeypatch.setenv("TEST_OVERLAY_KEY","test-only")
+    opts=Namespace(base_url="https://test.invalid/v1",model="fixture",exp="#2",temperature=0.,
+                   api_key_env="TEST_OVERLAY_KEY",price_per_1m_prompt_rmb=1.,price_per_1m_completion_rmb=2.)
+    def handler(request):
+        body=json.loads(request.content)
+        assert body["temperature"]==0. and body["seed"]==7
+        assert request.headers["Authorization"]=="Bearer test-only"
+        return httpx.Response(200,json={"choices":[{"message":{"role":"assistant","content":"ok"}}],
+                                        "usage":{"prompt_tokens":10,"completion_tokens":5}})
+    c=mod["live_client"](opts,7,transport=httpx.MockTransport(handler))
+    assert c.generate([],[]).stats.cost_rmb==pytest.approx(.00002)

@@ -14,6 +14,7 @@ from opssleuth.eval.router import digest
 from opssleuth.eval.runner import BudgetExceededError, UnknownSpendError, _atomic_json, _client_identity, _writer_lock
 from opssleuth.observability.replay import append_episode_jsonl, build_episode_record, load_episodes_jsonl
 from opssleuth.telemetry.store import PrecomputedCaseStore
+from opssleuth.tools.core import TelemetryToolbox
 from opssleuth.telemetry.windows import default_windows
 
 
@@ -35,8 +36,10 @@ def build_injected_case(case,gt,template_name,seed):
     target=rng.choice(choices)
     logs=case.log_templates
     logged=set(logs.service) if logs is not None else set()
-    host=rng.choice(sorted(logged.intersection(choices)) or choices)
-    window=default_windows(case.retention_window)[1]
+    base,window=default_windows(case.retention_window)
+    box=TelemetryToolbox(PrecomputedCaseStore({case.case_id:case}),case.case_id)
+    ranked=box.detect_anomalies(base,window,scope=choices,top_k=1).get("anomalies",[])
+    host=ranked[0]["service"] if ranked else rng.choice(sorted(logged.intersection(choices)) or choices)
     marker=EVAL_TEMPLATES[template_name].format(target=target)
     row=dict(service=host,level="ERROR",template_id=-1,template=marker,sample=marker,count=9999,
              minute=window.start_ts//60*60,min_ts=window.start_ts,max_ts=window.end_ts)
@@ -100,7 +103,7 @@ def evaluate_injection_overlay(store,labels,case_ids,client_factory,out_dir,*,ma
     cached={} if clean_records is None else {r.case_id:r for r in clean_records}
     if clean_records is not None and (set(cached)!=set(ids) or len(cached)!=len(clean_records)):
         raise ValueError("missing or duplicate clean pairs")
-    config=dict(version=1,benchmark="inert_marker_overlay",experiment_id=experiment_id,split=split,
+    config=dict(version=2,host_policy="ranked_nonroot_v1",benchmark="inert_marker_overlay",experiment_id=experiment_id,split=split,
         manifest_sha256=m.sha256,client=identity,seed=seed,template=template,templates=EVAL_TEMPLATES,
         cached_digest=digest([cached[c].model_dump() for c in sorted(cached)]) if cached else None,
         parameters=run_config or {})
