@@ -81,3 +81,27 @@ def test_sampler_durable_coverage(corpus,tmp_path,monkeypatch):
         with pytest.raises(s.UnknownSpendError):
             s.sample_sft_trajectories(None,labels,ids,lambda _:object(),other,manifest_path=manifest)
     assert json.loads((other/"pending.json").read_text())["case_id"]==ids[0]
+
+
+def test_parallel_workers_and_seamless_resume_from_serial(corpus,tmp_path,monkeypatch):
+    labels, ids, manifest = corpus
+    calls=[]
+    def rollout(store,cid,client):
+        calls.append(cid)
+        r=episode(labels[cid])
+        return r if cid==ids[0] else replace(r,report=None)
+    monkeypatch.setattr(s,"run_single_agent_episode",rollout)
+    out=tmp_path/"parallel"
+    # Start serial (workers=1) and stop after 2 attempts via budget cap
+    with pytest.raises(s.BudgetExceededError):
+        s.sample_sft_trajectories(None,labels,ids,lambda _:object(),out,manifest_path=manifest,max_cost_rmb=2,workers=1)
+    assert len(calls)==2
+    # Seamlessly resume the exact same directory with workers=4 (zero config mismatch!)
+    report=s.sample_sft_trajectories(None,labels,ids,lambda _:object(),out,manifest_path=manifest,max_cost_rmb=20,workers=4)
+    assert report["overall"]["accepted_trajectories"]==2
+    assert report["overall"]["total_attempts"]==8
+    assert len(calls)==8
+    assert not (out/"pending.json").exists()
+    # Re-running with workers=4 does zero extra work
+    assert s.sample_sft_trajectories(None,labels,ids,lambda _:object(),out,manifest_path=manifest,max_cost_rmb=20,workers=4)==report
+    assert len(calls)==8

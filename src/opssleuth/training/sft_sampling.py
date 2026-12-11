@@ -1,10 +1,12 @@
 """Train-only grounded teacher sampling. A durable receipt joins the two output journals."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from math import fsum, isfinite
 import os
 from pathlib import Path
+from threading import Event, Lock
 
 from opssleuth.agents.single_agent import _Budget, local_qwen_tokenizer, run_single_agent_episode
 from opssleuth.data.splits import load_and_verify_manifest
@@ -100,14 +102,15 @@ def _coverage(ids, rows):
 def sample_sft_trajectories(store, labels, train_case_ids, client_factory, out_dir, target_per_case=2,
                             max_attempts_per_case=6, max_total_accepted=600, seed_base=100,
                             max_cost_rmb=80., resume=True, run_config=None, *,
-                            manifest_path=Path("splits/manifest.json")):
+                            manifest_path=Path("splits/manifest.json"), workers=1):
     manifest = load_and_verify_manifest(manifest_path)
     ids = sorted(train_case_ids)
     if (not ids or len(set(ids)) != len(ids) or not set(ids) <= set(manifest.splits["train"])
             or any(labels[c].case_id != c for c in ids)):
         raise ValueError("expected unique train cases with matching labels")
     if (not isfinite(max_cost_rmb) or max_cost_rmb < 0 or min(target_per_case, max_attempts_per_case) < 1
-            or (max_total_accepted is not None and max_total_accepted < 1)):
+            or (max_total_accepted is not None and max_total_accepted < 1)
+            or type(workers) is not int or workers < 1):
         raise ValueError("invalid sampling limits")
     tok = local_qwen_tokenizer()
     clients = {k: client_factory(seed_base+k) for k in range(max_attempts_per_case)}
@@ -166,6 +169,12 @@ def sample_sft_trajectories(store, labels, train_case_ids, client_factory, out_d
                 raise ValueError("pending config mismatch")
             if "row" in receipt:
                 finish(receipt)
+            elif "in_flight" in receipt:
+                unresolved = [item for item in receipt["in_flight"]
+                              if (item["case_id"], item["attempt"]) not in logs]
+                if unresolved and not mock:
+                    raise UnknownSpendError("unresolved provider request; reconcile before resume")
+                pending.unlink()
             elif not mock:
                 raise UnknownSpendError("unresolved provider request; reconcile before resume")
             else:
@@ -174,42 +183,115 @@ def sample_sft_trajectories(store, labels, train_case_ids, client_factory, out_d
             raise UnknownSpendError("unresolved provider usage")
         if {k for k,v in logs.items() if v["accepted"]} != examples.keys():
             raise ValueError("inconsistent sampling journals")
-        for cid in ids:
-            gt = labels[cid]
-            for k, client in clients.items():
-                if (sum(key[0] == cid for key in examples) >= target_per_case or
-                        (max_total_accepted is not None and len(examples) >= max_total_accepted)):
-                    break
-                if (cid,k) in logs:
-                    continue
-                spent = fsum(r["cost_rmb"] for r in logs.values())
-                if spent >= max_cost_rmb:
-                    raise BudgetExceededError(f"spent {spent} RMB; stopped before next attempt")
-                intent = dict(case_id=cid, attempt=k, seed=seed_base+k, run_fingerprint=fingerprint)
-                _atomic_json(pending, intent)
-                try:
-                    run = run_single_agent_episode(store, cid, client)
-                    if run.case_id != cid or not isfinite(run.cost_rmb) or run.cost_rmb < 0:
-                        raise ValueError("invalid episode identity or cost")
-                    ok, why = check_sft_acceptance(run, gt, tokenizer=tok)
-                    score = score_trajectory(run.report, run.tool_calls, gt)
-                    common = dict(**intent, dataset=gt.dataset, system=gt.system, fault_type=gt.fault_type,
-                                  fault_group=gt.fault_group)
-                    row = dict(**common, accepted=ok, reason=why, service_hit=score.service_hit,
-                               evidence_valid=score.evidence_valid, tool_error_count=sum(c.status=="error" for c in run.tool_calls),
-                               thinking_leaks=run.thinking_leaks, prompt_tokens=run.prompt_tokens,
-                               completion_tokens=run.completion_tokens, cost_rmb=run.cost_rmb,
-                               cost_complete=run.metadata.get("cost_complete", True),
-                               unknown_usage_attempts=run.metadata.get("unknown_usage_attempts", 0))
-                    ex = dict(**common, messages=normalized(run.messages), tool_call_count=len(run.tool_calls),
-                              score_total=score.total) if ok else None
-                    receipt = dict(**intent, row=row, example=ex)
-                    _atomic_json(pending, receipt)
-                except Exception as exc:
-                    if mock:
-                        raise
-                    raise UnknownSpendError("provider request requires reconciliation") from exc
-                finish(receipt)
+        if workers == 1:
+            for cid in ids:
+                gt = labels[cid]
+                for k, client in clients.items():
+                    if (sum(key[0] == cid for key in examples) >= target_per_case or
+                            (max_total_accepted is not None and len(examples) >= max_total_accepted)):
+                        break
+                    if (cid,k) in logs:
+                        continue
+                    spent = fsum(r["cost_rmb"] for r in logs.values())
+                    if spent >= max_cost_rmb:
+                        raise BudgetExceededError(f"spent {spent} RMB; stopped before next attempt")
+                    intent = dict(case_id=cid, attempt=k, seed=seed_base+k, run_fingerprint=fingerprint)
+                    _atomic_json(pending, intent)
+                    try:
+                        run = run_single_agent_episode(store, cid, client)
+                        if run.case_id != cid or not isfinite(run.cost_rmb) or run.cost_rmb < 0:
+                            raise ValueError("invalid episode identity or cost")
+                        ok, why = check_sft_acceptance(run, gt, tokenizer=tok)
+                        score = score_trajectory(run.report, run.tool_calls, gt)
+                        common = dict(**intent, dataset=gt.dataset, system=gt.system, fault_type=gt.fault_type,
+                                      fault_group=gt.fault_group)
+                        row = dict(**common, accepted=ok, reason=why, service_hit=score.service_hit,
+                                   evidence_valid=score.evidence_valid, tool_error_count=sum(c.status=="error" for c in run.tool_calls),
+                                   thinking_leaks=run.thinking_leaks, prompt_tokens=run.prompt_tokens,
+                                   completion_tokens=run.completion_tokens, cost_rmb=run.cost_rmb,
+                                   cost_complete=run.metadata.get("cost_complete", True),
+                                   unknown_usage_attempts=run.metadata.get("unknown_usage_attempts", 0))
+                        ex = dict(**common, messages=normalized(run.messages), tool_call_count=len(run.tool_calls),
+                                  score_total=score.total) if ok else None
+                        receipt = dict(**intent, row=row, example=ex)
+                        _atomic_json(pending, receipt)
+                    except Exception as exc:
+                        if mock:
+                            raise
+                        raise UnknownSpendError("provider request requires reconciliation") from exc
+                    finish(receipt)
+        else:
+            lock = Lock()
+            stop = Event()
+            in_flight = {}
+            first_error = []
+
+            def _sync_pending():
+                if in_flight:
+                    _atomic_json(pending, {"run_fingerprint": fingerprint, "in_flight": list(in_flight.values())})
+                elif pending.exists():
+                    pending.unlink()
+
+            def _run_case(cid):
+                gt = labels[cid]
+                for k, client in clients.items():
+                    if stop.is_set():
+                        return
+                    intent = dict(case_id=cid, attempt=k, seed=seed_base+k, run_fingerprint=fingerprint)
+                    with lock:
+                        if stop.is_set():
+                            return
+                        if (sum(key[0] == cid for key in examples) >= target_per_case or
+                                (max_total_accepted is not None and len(examples) >= max_total_accepted)):
+                            return
+                        if (cid, k) in logs:
+                            continue
+                        spent = fsum(r["cost_rmb"] for r in logs.values())
+                        if spent >= max_cost_rmb:
+                            first_error.append(BudgetExceededError(f"spent {spent} RMB; stopped before next attempt"))
+                            stop.set()
+                            return
+                        in_flight[cid, k] = intent
+                        _sync_pending()
+                    try:
+                        run = run_single_agent_episode(store, cid, client)
+                        if run.case_id != cid or not isfinite(run.cost_rmb) or run.cost_rmb < 0:
+                            raise ValueError("invalid episode identity or cost")
+                    except Exception as exc:
+                        with lock:
+                            first_error.append(exc if mock else UnknownSpendError("provider request requires reconciliation"))
+                            stop.set()
+                        return
+                    with lock:
+                        ok, why = check_sft_acceptance(run, gt, tokenizer=tok)
+                        score = score_trajectory(run.report, run.tool_calls, gt)
+                        common = dict(**intent, dataset=gt.dataset, system=gt.system, fault_type=gt.fault_type,
+                                      fault_group=gt.fault_group)
+                        row = dict(**common, accepted=ok, reason=why, service_hit=score.service_hit,
+                                   evidence_valid=score.evidence_valid, tool_error_count=sum(c.status=="error" for c in run.tool_calls),
+                                   thinking_leaks=run.thinking_leaks, prompt_tokens=run.prompt_tokens,
+                                   completion_tokens=run.completion_tokens, cost_rmb=run.cost_rmb,
+                                   cost_complete=run.metadata.get("cost_complete", True),
+                                   unknown_usage_attempts=run.metadata.get("unknown_usage_attempts", 0))
+                        if ok and (max_total_accepted is None or len(examples) < max_total_accepted):
+                            ex = dict(**common, messages=normalized(run.messages), tool_call_count=len(run.tool_calls),
+                                      score_total=score.total)
+                            _append(accepted, examples, ex)
+                        elif ok:
+                            row["accepted"] = False
+                            row["reason"] = "global_cap_reached"
+                        _append(attempts, logs, row)
+                        in_flight.pop((cid, k), None)
+                        _sync_pending()
+                        if not row["cost_complete"] or row["unknown_usage_attempts"]:
+                            first_error.append(UnknownSpendError("incomplete provider usage; reconcile before resume"))
+                            stop.set()
+                            return
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_run_case, ids))
+            if first_error:
+                raise first_error[0]
         report = {"overall": _coverage(ids, list(logs.values()))}
         for name, field in [("by_dataset", lambda g:g.dataset), ("by_fault_type", lambda g:f"{g.dataset}::{g.fault_type}")]:
             groups = {}

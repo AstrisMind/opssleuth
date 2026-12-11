@@ -33,9 +33,12 @@ def main():
     p.add_argument("--max-total-accepted", type=int, default=600)
     p.add_argument("--seed-base", type=int, default=100)
     p.add_argument("--max-cost-rmb", type=float, default=80.)
+    p.add_argument("--workers", type=int, default=1)
     a = p.parse_args()
     if a.limit_cases is not None and a.limit_cases < 1:
         p.error("limit must be positive")
+    if a.workers < 1:
+        p.error("workers must be positive")
     if a.mock:
         def factory(seed):
             return ScriptedChatClient(mock_turn)
@@ -54,7 +57,7 @@ def main():
     digest = hashlib.sha256(json.dumps({c:index[c] for c in ids}, sort_keys=True).encode()).hexdigest()
     report = sample_sft_trajectories(store, labels, ids, factory, a.out_dir, a.target_per_case,
         a.max_attempts_per_case, a.max_total_accepted, a.seed_base, a.max_cost_rmb, a.resume,
-        {"limit_cases":a.limit_cases, "cache_digest":digest}, manifest_path=a.manifest)
+        {"limit_cases":a.limit_cases, "cache_digest":digest}, manifest_path=a.manifest, workers=a.workers)
     print(json.dumps(report["overall"], indent=2))
 
 
