@@ -79,7 +79,8 @@ def build_episode_record(experiment_id: str, seed: int, run: AgentRunOutput, gt:
         completion_tokens=run.completion_tokens, cost_rmb=run.cost_rmb, latency_ms=run.latency_ms,
         thinking_leaks=run.thinking_leaks,
         tool_calls=[{**asdict(c), "services_mentioned": sorted(c.services_mentioned)} for c in run.tool_calls],
-        report=report.model_dump(mode="json") if report else None, messages=run.messages, metadata=run.metadata,
+        report=report.model_dump(mode="json") if report else None, messages=run.messages,
+        metadata={**run.metadata, "score_breakdown": asdict(score)},
     )
 
 

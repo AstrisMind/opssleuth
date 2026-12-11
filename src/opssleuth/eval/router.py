@@ -9,6 +9,7 @@ from statistics import fmean, pstdev
 import numpy as np
 
 from opssleuth.data.splits import load_and_verify_manifest
+from opssleuth.eval.routing_rule import should_escalate
 from opssleuth.eval.runner import _atomic_json, _writer_lock
 from opssleuth.eval.stats import cluster_bootstrap_ci
 from opssleuth.observability.replay import load_episodes_jsonl
@@ -38,19 +39,6 @@ def read_run(path, split, manifest):
         raise ValueError("inconsistent client configuration")
     identity=digest([cfg["experiment_id"],next(iter(clients)),params.get("checkpoint_id"),params["source_sha256"]])
     return rows,identity,cfg
-
-
-def should_escalate(record, policy, tau):
-    if policy not in ("confidence_and_failure","failure_or_abstention") or not 0<=tau<=1:
-        raise ValueError("invalid routing policy or threshold")
-    if record.status!="diagnosed":
-        return True, "abstention" if record.status=="insufficient_evidence" else "invalid_format"
-    if policy=="confidence_and_failure":
-        if record.report is None:
-            return True,"invalid_format"
-        if record.report["root_cause"]["confidence"]<tau:
-            return True,"low_confidence"
-    return False,"retained"
 
 
 def _pairs(small,big):
