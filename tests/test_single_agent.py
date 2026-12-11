@@ -285,17 +285,35 @@ def test_countdown_inside_tool_results(transport):
     from opssleuth.schemas import TimeWindow
     from opssleuth.tools.truncation import estimate_tokens
 
-    case, _ = _large_case()
-    actions = iter([turn(("get_topology", {}), ("search_logs", {"service": "missing"})),
-                    turn(("get_topology", {"offset": -1})),
+    import pandas as pd
+
+    case, names = _large_case()
+    case.log_templates = pd.DataFrame([dict(service=names[0], level="ERROR", template="timeout",
+        sample="request timeout " * 200, count=1, min_ts=60, max_ts=60)])
+    actions = iter([turn(("get_topology", {}), ("get_topology", {"offset": -1})),
+                    turn(("search_logs", {"service": names[0]})),
                     turn(("submit_report", {"payload": REPORT}))])
     out = run_single_agent_episode(PrecomputedCaseStore({case.case_id: case}), case.case_id,
         ScriptedChatClient(lambda *_: next(actions)), TimeWindow(start_ts=0, end_ts=60),
         TimeWindow(start_ts=60, end_ts=61), max_turns=4, tool_transport=transport)
     wires = [m["content"] for m in out.messages if m["role"] == "tool"]
-    page, missing, invalid, submit = map(json.loads, wires)
-    assert page["truncated"] and [r["status"] for r in (page, missing, invalid)] == ["ok", "unavailable", "error"]
-    assert [(r["call_id"], r["calls_remaining"]) for r in (page, missing, invalid)] == [
-        ("tc1", 3), ("tc2", 2), ("tc3", 1)]
+    page, invalid, log, submit = map(json.loads, wires)
+    assert page["truncated"] and invalid["status"] == "error"
+    for i, reply in enumerate((page, invalid, log), 1):
+        assert list(reply)[:2] == ["tool_call_id", "calls_remaining"]
+        assert (reply["tool_call_id"], reply["calls_remaining"]) == (f"tc{i}", 4-i)
+        assert "call_id" not in reply and ("action_required" in reply) == (i == 3)
+    assert list(log)[2] == "action_required" and log["action_required"] == "FINAL_CALL_USE_submit_report_NOW"
+    assert log["content"].startswith("<telemetry_data>") and log["content"].endswith("</telemetry_data>")
     assert submit["status"] == "accepted" and "calls_remaining" not in submit
     assert max(map(estimate_tokens, wires)) <= 350
+
+
+def test_submit_report_describes_reference_keys_and_signal_types():
+    from opssleuth.training.production_schemas import production_schemas
+    tool = next(t["function"] for t in production_schemas() if t["function"]["name"] == "submit_report")
+    desc = tool["parameters"]["properties"]["payload"]["description"]
+    for fragment in ('status: "diagnosed"|"insufficient_evidence"', 'tool_call_id ("tc1"...',
+                     'signal ("metric"|"log"|"trace")', 'backup_candidates: [{service, confidence}]',
+                     '"cpu"|"mem"|"disk"|"delay"|"loss"|"socket"|null'):
+        assert fragment in desc

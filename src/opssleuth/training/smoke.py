@@ -95,10 +95,12 @@ class TRLTools:
         """Submit the final diagnosis or an explicit abstention.
 
         Args:
-            payload: Object with status, root_cause (service/fault_type/confidence), backup_candidates,
-                evidence_refs (tool_call_id/service/signal/observation), observed_facts, next_readonly_checks,
-                and suggested_remediation.
-                root_cause.confidence + sum(backup_candidates[].confidence) <= 1.0. fault_type: Use cpu|mem|disk|delay|loss|socket only when clear; otherwise or for code faults use null.
+            payload: status: "diagnosed"|"insufficient_evidence"; root_cause: {service, fault_type
+                ("cpu"|"mem"|"disk"|"delay"|"loss"|"socket"|null), confidence}; use null for unclear or code
+                faults. backup_candidates: [{service, confidence}] (max 2; sum of all confidences <= 1.0); evidence_refs:
+                [{tool_call_id ("tc1"...), service, signal ("metric"|"log"|"trace"),
+                observation}]; copy tool_call_id from the tool result. Put metric names in observation, not
+                signal. observed_facts: [str]; next_readonly_checks: [str]; suggested_remediation: str.
         """
         return self._env.call_tool("submit_report", {"payload": payload})
 

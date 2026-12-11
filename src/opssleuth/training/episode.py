@@ -11,6 +11,7 @@ from opssleuth.eval.scorer import ToolCallRecord
 from opssleuth.schemas import ReportPayload, TimeWindow
 from opssleuth.telemetry.windows import default_windows
 from opssleuth.tools.core import TelemetryToolbox
+from opssleuth.tools.truncation import estimate_tokens
 from .prompt_formatter import PromptFormatter
 
 SYSTEM = ("You are a read-only SRE. Inspect telemetry before diagnosing. Call IDs are tc1, tc2, etc. "
@@ -18,6 +19,19 @@ SYSTEM = ("You are a read-only SRE. Inspect telemetry before diagnosing. Call ID
           "When calls_remaining is 1, call submit_report immediately.")
 TOOLS = frozenset({"get_topology", "detect_anomalies", "query_metrics", "search_logs",
                    "query_traces", "submit_report"})
+
+
+def _call_header(identifier, remaining):
+    header = {"tool_call_id": identifier, "calls_remaining": remaining}
+    if remaining == 1:
+        header["action_required"] = "FINAL_CALL_USE_submit_report_NOW"
+    return header
+
+
+# Replacing the header's braces with the comma and space of a larger JSON
+# object costs the same. Specialist IDs are longer, but have no report reminder.
+_HEADER_TOKENS = max(estimate_tokens(json.dumps(_call_header("tc8", 1))),
+                     estimate_tokens(json.dumps(_call_header("tc_metric_8", 0))))
 
 
 def _observed_services(name, args, reply):
@@ -83,7 +97,7 @@ class TelemetryEpisode:
         # Leave room for the JSON call metadata, including specialist-prefixed IDs.
         # Budget before pagination/log truncation so cursors and evidence stay accurate.
         self.toolbox = copy(toolbox)
-        self.toolbox.max_tokens = min(toolbox.max_tokens, 350 - 16)
+        self.toolbox.max_tokens = min(toolbox.max_tokens, 350 - _HEADER_TOKENS)
         self.invoke, self.max_turns = invoke, max_turns
         self.baseline_window, self.target_window = base, target
         self.report, self.terminated, self.turns = None, False, 0
@@ -125,7 +139,7 @@ class TelemetryEpisode:
         self.tool_calls.append(ToolCallRecord(identifier, name, recorded_args, status,
                                              _observed_services(name, action, reply)))
         if name != "submit_report":
-            reply = {**reply, "call_id": identifier, "calls_remaining": self.max_turns - len(self.tool_calls)}
+            reply = {**_call_header(identifier, self.max_turns - len(self.tool_calls)), **reply}
         if name == "submit_report" or len(self.tool_calls) >= self.max_turns:
             self.terminated = True
         return json.dumps(reply, ensure_ascii=False, allow_nan=False)

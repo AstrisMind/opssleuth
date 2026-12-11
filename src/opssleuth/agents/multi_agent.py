@@ -261,7 +261,11 @@ def _investigate(modality, brief, box, base, target, client, steps):
                 reply = json.loads(session.call_tool(action, args))
                 record = replace(session.tool_calls[-1], tool_call_id=identifier)
             # Worker-visible IDs and remaining slots include denied calls as well.
-            reply.update(call_id=identifier, calls_remaining=steps-len(records)-1)
+            reply.pop("action_required", None)  # Only the lead can submit a report.
+            reply.pop("tool_call_id", None)
+            reply.pop("calls_remaining", None)
+            # Keep controls first even for locally generated denials.
+            reply = {"tool_call_id": identifier, "calls_remaining": steps - len(records) - 1, **reply}
             records.append(record)
             truncated |= was_truncated(reply)
             messages.append(_reply(identifier, action, reply))
