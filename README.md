@@ -121,7 +121,6 @@ opssleuth/
 │   ├── observability/            # JSONL 轨迹回放与可选 Langfuse 追踪
 │   └── training/                 # 教师采样、SFT、难度过滤、TRL + vLLM 多轮 GRPO
 ├── scripts/                      # 端到端可执行 CLI 脚本与终端演示回放 (replay_demo.py)
-├── docs/single-agent-serving.md  # 本地 vLLM 推理服务配置说明
 └── tests/                        # 167 个单元测试（无 GPU 即可完整运行）
 ```
 
