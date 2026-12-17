@@ -182,36 +182,72 @@ def evaluate_experiment(experiment_id: str, store: PrecomputedCaseStore, labels:
                 raise _unknown(*key, out)
             pending.unlink()
 
-        for cid in ids:
-            todo = [s for s in seeds if (cid, s) not in done]
-            if not todo:
-                continue
-            pc = store.get_case(cid)
-            pred = run_anomaly_top1_baseline(store, cid, *default_windows(pc.retention_window))
-            gt = labels[cid]  # Labels join only downstream of the baseline; models never receive them.
-            for s in todo:
-                spend = fsum(r.cost_rmb for r in rows)
-                if spend >= max_cost_rmb:
-                    raise BudgetExceededError(f"spent {spend} RMB (limit {max_cost_rmb}); stopped before {cid}, seed={s}")
-                _atomic_json(pending, {"case_id": cid, "seed": s})
-                try:
-                    run = methods[experiment_id](store, cid, clients[s])
-                    run.metadata.update(run_fingerprint=fingerprint, mode=mode, baseline_pred=pred,
-                                        baseline_ac1=int(pred == gt.root_cause_service),
-                                        baseline_upstream_error=is_cascade_upstream_error(
-                                            pred, gt.root_cause_service, pc.topology_edges))
-                    row = build_episode_record(experiment_id, s, run, gt, pc.topology_edges)
+        workers = max(1, int(os.environ.get("EVAL_WORKERS", "1")))
+        if workers == 1:
+            for cid in ids:
+                todo = [s for s in seeds if (cid, s) not in done]
+                if not todo:
+                    continue
+                pc = store.get_case(cid)
+                pred = run_anomaly_top1_baseline(store, cid, *default_windows(pc.retention_window))
+                gt = labels[cid]  # Labels join only downstream of the baseline; models never receive them.
+                for s in todo:
+                    spend = fsum(r.cost_rmb for r in rows)
+                    if spend >= max_cost_rmb:
+                        raise BudgetExceededError(f"spent {spend} RMB (limit {max_cost_rmb}); stopped before {cid}, seed={s}")
+                    _atomic_json(pending, {"case_id": cid, "seed": s})
+                    try:
+                        run = methods[experiment_id](store, cid, clients[s])
+                        run.metadata.update(run_fingerprint=fingerprint, mode=mode, baseline_pred=pred,
+                                            baseline_ac1=int(pred == gt.root_cause_service),
+                                            baseline_upstream_error=is_cascade_upstream_error(
+                                                pred, gt.root_cause_service, pc.topology_edges))
+                        row = build_episode_record(experiment_id, s, run, gt, pc.topology_edges)
+                        append_episode_jsonl(journal, row)
+                    except Exception as exc:
+                        if mode == "mock":
+                            raise
+                        raise _unknown(cid, s, out) from exc
+                    rows.append(row)
+                    if _incomplete(row):
+                        raise _unknown(cid, s, out)
+                    pending.unlink()
+                    if tracer is not None:
+                        tracer.log_episode(row)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Lock
+            lock = Lock()
+            tasks = []
+            for cid in ids:
+                todo = [s for s in seeds if (cid, s) not in done]
+                if not todo:
+                    continue
+                pc = store.get_case(cid)
+                pred = run_anomaly_top1_baseline(store, cid, *default_windows(pc.retention_window))
+                gt = labels[cid]
+                for s in todo:
+                    tasks.append((cid, s, pc, pred, gt))
+
+            def _run_one(task):
+                cid, s, pc, pred, gt = task
+                run = methods[experiment_id](store, cid, clients[s])
+                run.metadata.update(run_fingerprint=fingerprint, mode=mode, baseline_pred=pred,
+                                    baseline_ac1=int(pred == gt.root_cause_service),
+                                    baseline_upstream_error=is_cascade_upstream_error(
+                                        pred, gt.root_cause_service, pc.topology_edges))
+                row = build_episode_record(experiment_id, s, run, gt, pc.topology_edges)
+                with lock:
                     append_episode_jsonl(journal, row)
-                except Exception as exc:
-                    if mode == "mock":
-                        raise
-                    raise _unknown(cid, s, out) from exc
-                rows.append(row)
+                    rows.append(row)
+                    if tracer is not None:
+                        tracer.log_episode(row)
                 if _incomplete(row):
                     raise _unknown(cid, s, out)
-                pending.unlink()
-                if tracer is not None:
-                    tracer.log_episode(row)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for fut in [pool.submit(_run_one, t) for t in tasks]:
+                    fut.result()
         if tracer is not None:
             tracer.flush()
         datasets = sorted({r.dataset for r in rows})

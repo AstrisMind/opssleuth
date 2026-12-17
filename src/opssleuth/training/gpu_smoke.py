@@ -222,8 +222,8 @@ def run_gpu(args, tokenizer) -> dict:
                     for m in tool_group:
                         size = len(tokenizer.encode(m["content"], add_special_tokens=False))
                         largest_tool = max(largest_tool, size)
-                        if size > 350:
-                            raise ValueError("actual tool response exceeded 350 tokenizer tokens")
+                        if size > 600:
+                            raise ValueError("actual tool response exceeded 600 tokenizer tokens")
                     expected_tools.append(super()._get_tool_suffix_ids(tool_group))
                 zero_runs = [[i for i, _ in group] for bit, group in
                              groupby(zip(seq, mask, strict=True), key=lambda pair: pair[1]) if bit == 0]

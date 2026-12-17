@@ -1,5 +1,6 @@
 """Measure grounded hits for independent samples from one frozen #5 policy."""
 import json
+import os
 from hashlib import sha256
 from math import fsum, isfinite
 from pathlib import Path
@@ -62,31 +63,59 @@ def filter_grpo_cases(store, labels, train_case_ids, client_factory, out_dir, *,
                 raise UnknownSpendError("unresolved provider request; reconcile before retry")
             pending.unlink()
         spent=fsum(r["cost_rmb"] for r in rows.values())
-        for cid in ids:
-            for i,client in enumerate(clients):
-                if (cid,i) in rows:
-                    continue
-                if spent >= max_cost_rmb:
-                    raise BudgetExceededError(f"spent {spent} RMB; stopped before next sample")
+        workers=max(1,int(os.environ.get("GRPO_FILTER_WORKERS","1")))
+        if workers==1:
+            for cid in ids:
+                for i,client in enumerate(clients):
+                    if (cid,i) in rows:
+                        continue
+                    if spent >= max_cost_rmb:
+                        raise BudgetExceededError(f"spent {spent} RMB; stopped before next sample")
+                    intent=dict(case_id=cid, attempt=i, sample_idx=i, seed=seed+i, run_fingerprint=fp)
+                    _atomic_json(pending,intent)
+                    try:
+                        run=run_single_agent_episode(store,cid,client)
+                        if run.case_id!=cid or not isfinite(run.cost_rmb) or run.cost_rmb<0:
+                            raise ValueError("invalid episode identity or cost")
+                        score=score_trajectory(run.report,run.tool_calls,labels[cid])
+                        row=dict(**intent, hit=score.service_hit and score.evidence_valid, reward=score.total,
+                                 cost_rmb=run.cost_rmb, cost_complete=run.metadata.get("cost_complete",True),
+                                 unknown_usage_attempts=run.metadata.get("unknown_usage_attempts",0))
+                        _append(journal,rows,row)
+                    except Exception as exc:
+                        if mock:
+                            raise
+                        raise UnknownSpendError("provider request requires reconciliation") from exc
+                    if not row["cost_complete"] or row["unknown_usage_attempts"]:
+                        raise UnknownSpendError("unknown provider usage")
+                    pending.unlink()
+                    spent=fsum((spent,run.cost_rmb))
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Lock
+            lock=Lock()
+            tasks=[(cid,i,client) for cid in ids for i,client in enumerate(clients) if (cid,i) not in rows]
+
+            def _run_sample(task):
+                nonlocal spent
+                cid,i,client=task
                 intent=dict(case_id=cid, attempt=i, sample_idx=i, seed=seed+i, run_fingerprint=fp)
-                _atomic_json(pending,intent)
-                try:
-                    run=run_single_agent_episode(store,cid,client)
-                    if run.case_id!=cid or not isfinite(run.cost_rmb) or run.cost_rmb<0:
-                        raise ValueError("invalid episode identity or cost")
-                    score=score_trajectory(run.report,run.tool_calls,labels[cid])
-                    row=dict(**intent, hit=score.service_hit and score.evidence_valid, reward=score.total,
-                             cost_rmb=run.cost_rmb, cost_complete=run.metadata.get("cost_complete",True),
-                             unknown_usage_attempts=run.metadata.get("unknown_usage_attempts",0))
-                    _append(journal,rows,row)
-                except Exception as exc:
-                    if mock:
-                        raise
-                    raise UnknownSpendError("provider request requires reconciliation") from exc
+                run=run_single_agent_episode(store,cid,client)
+                if run.case_id!=cid or not isfinite(run.cost_rmb) or run.cost_rmb<0:
+                    raise ValueError("invalid episode identity or cost")
+                score=score_trajectory(run.report,run.tool_calls,labels[cid])
+                row=dict(**intent, hit=score.service_hit and score.evidence_valid, reward=score.total,
+                         cost_rmb=run.cost_rmb, cost_complete=run.metadata.get("cost_complete",True),
+                         unknown_usage_attempts=run.metadata.get("unknown_usage_attempts",0))
                 if not row["cost_complete"] or row["unknown_usage_attempts"]:
                     raise UnknownSpendError("unknown provider usage")
-                pending.unlink()
-                spent=fsum((spent,run.cost_rmb))
+                with lock:
+                    _append(journal,rows,row)
+                    spent=fsum((spent,run.cost_rmb))
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for fut in [pool.submit(_run_sample,t) for t in tasks]:
+                    fut.result()
         per={}
         for cid in ids:
             samples=[rows[cid,i] for i in range(k_samples)]

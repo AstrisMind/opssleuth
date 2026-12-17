@@ -1,9 +1,16 @@
 data/raw/
 data/cache/
 runs/
+docs/superpowers/
 .venv/
 __pycache__/
 *.pyc
 *.pt
+*.bin
+*.safetensors
+*.tar
+*.tar.gz
+.env
+.env.*
 *.egg-info/
 .pytest_cache/

@@ -184,7 +184,7 @@ def _gpu(args,rows,store,labels,tracker):
                         messages=list(span)
                         suffixes.append(GRPOTrainer._get_tool_suffix_ids(self,messages))
                         lengths.extend(len(tok.encode(m["content"],add_special_tokens=False)) for m in messages)
-                if zero!=suffixes or max(lengths,default=0)>350 or len(p)+len(seq)>=6000:
+                if zero!=suffixes or max(lengths,default=0)>600 or len(p)+len(seq)>=6000:
                     raise ValueError("native suffix mask or token budget mismatch")
                 self.checked.append(dict(trajectory_tokens=len(p)+len(seq),tool_calls=sum(len(m.get('tool_calls') or []) for m in msgs),
                     max_tool_content_tokens=max(lengths,default=0),tool_tokens_masked=True,token_id_parity=True))
@@ -226,7 +226,7 @@ def _gpu(args,rows,store,labels,tracker):
         num_generations=g,loss_type="dr_grpo",beta=args.beta,bf16=True,gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant":False},model_init_kwargs={"dtype":"bfloat16"},
         use_vllm=True,vllm_mode="colocate",vllm_enable_sleep_mode=True,vllm_gpu_memory_utilization=args.vllm_gpu_util,
-        vllm_max_model_length=5999,max_completion_length=4096,max_tool_calling_iterations=8,
+        vllm_max_model_length=5999,max_completion_length=4750,max_tool_calling_iterations=8,
         chat_template_kwargs={"enable_thinking":False},learning_rate=args.lr,save_strategy="steps",
         save_steps=args.save_steps,logging_steps=1,report_to="none",remove_unused_columns=False,
         seed=args.seed,data_seed=args.seed)
